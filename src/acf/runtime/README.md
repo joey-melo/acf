@@ -50,8 +50,11 @@ project terminal; run the helpers below inside that terminal.
   from `[credentials]` in `config.toml`. Optional OOB key: `/run/acf/oob_key`,
   copied separately from the host's `oob.ssh_key_path`, also root-only mode `0600`.
   Use `ssh -i /run/acf/oob_key -l USER HOST` (or `sudo ssh` as an unprivileged agent).
-- Environment: `ACF_PROJECT` identifies the project. Files and Browser do not
-  require service credentials.
+- Environment: `ACF_PROJECT` identifies the project and supplies the Files page
+  title, `<project> | Files`. The host sets the network guard's hostname to this
+  name; Docker's shared-network workload inherits it as its real hostname.
+  Existing guards need Apply settings/recreation for the hostname update; Sync
+  updates the Files title. Files and Browser do not require service credentials.
 - `ACF_INTEGRATIONS` is the comma-separated integration allowlist from host
   configuration. A disabled Caido integration skips skill dependency installation;
   `services.caido` independently controls browser proxying and the Caido service.
@@ -98,6 +101,13 @@ project terminal; run the helpers below inside that terminal.
 The optional XFCE desktop runs on display `:2`, independently of Browser on `:1`.
 It includes a panel, file manager, terminal, and a Chromium launcher that follows
 the environment's Caido mode. Its separate noVNC webroot has no browser-profile toolbar.
+Sound is off by default. All managed and wrapper-launched Chromium processes use
+`--mute-audio`, including routing-change relaunches. Both noVNC webroots require
+`bell=off`; `acf-display` disables X11 bells before launching display clients.
+`install_sound_defaults.py` configures readline, tmux, and XFCE terminal bells at
+image build, boot, and Sync. Sync also silences the running tmux server and active
+displays without restarting their sessions. Open noVNC pages need a reload, and
+already-running browsers need a restart to receive the new settings.
 All desktop processes stay stopped until requested or enabled at boot.
 Upgrading an existing environment to the desktop requires the updated image and
 its published port; build and explicitly Apply configuration from the dashboard.

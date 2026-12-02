@@ -292,12 +292,14 @@ class DesktopBrowserTests(unittest.TestCase):
         trust.assert_not_called()
         arguments = execute.call_args.args[1]
         self.assertIn('--no-proxy-server', arguments)
+        self.assertIn('--mute-audio', arguments)
         self.assertFalse(any(arg.startswith('--proxy-server') or arg.startswith('--host-resolver-rules') for arg in arguments))
 
     def test_browser_reuses_mandatory_caido_arguments_and_separate_profile(self):
         arguments = desktop.browser_arguments(['https://example.test/path?q=value'])
         self.assertTrue(set(desktop.PROXY_ARGUMENTS).issubset(arguments))
         self.assertIn('--user-data-dir=/root/.config/acf/chromium-desktop', arguments)
+        self.assertIn('--mute-audio', arguments)
         self.assertEqual(arguments[-1], 'https://example.test/path?q=value')
         self.assertFalse(any('ignore-certificate-errors' in argument for argument in arguments))
 
@@ -359,7 +361,7 @@ class DesktopNoVNCTests(unittest.TestCase):
             self.assertIn('ACF Desktop', (desktop_root / 'index.html').read_text())
             self.assertFalse((desktop_root / 'acf-profiles.js').exists())
             self.assertEqual(json.loads((desktop_root / 'mandatory.json').read_text()),
-                             {'resize': 'remote'})
+                             {'resize': 'remote', 'bell': 'off'})
 
 
 if __name__ == '__main__':

@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-pip python3-venv build-essential \
     jq ripgrep file unzip zip xz-utils procps iproute2 iputils-ping dnsutils \
     netcat-openbsd socat less nano vim-tiny \
-    chromium tigervnc-standalone-server x11-utils openbox novnc python3-websockify \
+    chromium tigervnc-standalone-server x11-utils x11-xserver-utils openbox novnc python3-websockify \
     dbus-x11 xterm fonts-liberation fonts-dejavu-core libnss3-tools \
     openjdk-21-jdk-headless && rm -rf /var/lib/apt/lists/*
 RUN npm install -g @openai/codex@${CODEX_VERSION} @anthropic-ai/claude-code@${CLAUDE_VERSION} \
@@ -31,6 +31,7 @@ RUN chmod 0755 /opt/acf/bin/* \
     && python3 /opt/acf/install_browser_policy.py \
     && python3 /opt/acf/install_novnc.py \
     && printf 'set -g mouse on\nset -g history-limit 50000\nset -g default-terminal "screen-256color"\n' > /etc/tmux.conf \
+    && python3 /opt/acf/install_sound_defaults.py --no-live \
     && printf 'cd /workspace\n' >> /root/.bashrc \
     && printf 'cd /workspace\n' >> /home/agent/.bashrc
 WORKDIR /workspace

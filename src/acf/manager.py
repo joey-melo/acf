@@ -32,7 +32,7 @@ FILE_EXPLORER_ASSETS = (
 )
 SERVICE_RUNTIME_ASSETS = (
     'supervisor.py', 'service_report.py', 'service_endpoints.py', 'service_display.py', 'service_state.py',
-    'desktop.py', 'install_novnc.py',
+    'desktop.py', 'install_novnc.py', 'install_sound_defaults.py', 'bin/acf-display',
     'bin/acf-services', 'bin/acf-desktop-browser', 'novnc/profiles.js', 'novnc/profiles.css',
     'desktop-share/applications/chromium.desktop', 'desktop-share/xfce4/helpers/acf-browser.desktop',
 )
@@ -189,7 +189,9 @@ class Manager:
     def guard_args(self, name, settings, network, subnet, gateway):
         _, guard, _ = self.names(name)
         policy = settings["network"]
-        args = ["create", "--name", guard, *self.labels(name, "guard"), "--network", network,
+        # Docker inherits this hostname into workloads sharing the guard's
+        # network namespace; --hostname is forbidden on those workloads.
+        args = ["create", "--name", guard, "--hostname", name, *self.labels(name, "guard"), "--network", network,
                 "--restart", "no", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN",
                 "--cap-add", "SETUID", "--cap-add", "SETGID", "--security-opt", "no-new-privileges",
                 "--read-only", "--tmpfs", "/run:rw,nosuid,noexec,size=4m", "--pids-limit", "64",
@@ -497,6 +499,7 @@ class Manager:
         self._control_exec(container, "/usr/bin/python3", "/opt/acf/install_commands.py")
         self._control_exec(container, "/usr/bin/python3", "/opt/acf/install_codex_config.py")
         self._control_exec(container, "/usr/bin/python3", "/opt/acf/install_novnc.py")
+        self._control_exec(container, "/usr/bin/python3", "/opt/acf/install_sound_defaults.py")
         if isinstance(previous, dict) and previous.get("state") == "running" and previous.get("hashes") != hashes:
             # Reload changed assets without interrupting browsers or agents.
             # A service the user stopped stays stopped; unchanged syncs keep

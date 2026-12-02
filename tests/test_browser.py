@@ -1,6 +1,7 @@
 """Single-port browser switching without merging or replacing profile data."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -133,6 +134,35 @@ class BrowserTopologyTests(unittest.TestCase):
                 self.assertIn('--class=' + window_class, arguments)
                 self.assertIn('--remote-debugging-port=' + str(port), arguments)
                 self.assertIn('--remote-debugging-address=127.0.0.1', arguments)
+                self.assertIn('--mute-audio', arguments)
+
+    def test_display_wrapper_mutes_bell_after_readiness_before_launch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scripts = {
+                'xdpyinfo': 'printf "probe %s\\n" "$DISPLAY" >> "$ACF_TEST_EVENTS"\n'
+                            'if [ ! -e "$ACF_TEST_READY" ]; then : > "$ACF_TEST_READY"; exit 1; fi\n',
+                'sleep': 'exit 0\n',
+                'xset': 'printf "mute %s\\n" "$*" >> "$ACF_TEST_EVENTS"\nexit "$ACF_TEST_XSET_EXIT"\n',
+                'application': 'printf "launch %s\\n" "$DISPLAY" >> "$ACF_TEST_EVENTS"\n',
+            }
+            for name, script in scripts.items():
+                command = root / name
+                command.write_text('#!/bin/sh\n' + script)
+                command.chmod(0o755)
+            events, ready = root / 'events', root / 'ready'
+            for exit_code in ('0', '1'):
+                with self.subTest(xset_exit=exit_code):
+                    events.unlink(missing_ok=True)
+                    ready.unlink(missing_ok=True)
+                    result = subprocess.run(['/bin/sh', str(RUNTIME / 'bin/acf-display'), ':2', 'application'],
+                                            env={**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
+                                                 'ACF_TEST_EVENTS': str(events), 'ACF_TEST_READY': str(ready),
+                                                 'ACF_TEST_XSET_EXIT': exit_code},
+                                            capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(events.read_text().splitlines(),
+                                     ['probe :2', 'probe :2', 'mute -display :2 b off', 'launch :2'])
 
     def test_openbox_shortcuts_start_and_focus_correct_desktop(self):
         xml = ET.parse(RUNTIME / 'openbox.xml')
@@ -275,18 +305,18 @@ class NoVNCInstallTests(unittest.TestCase):
             self.assertEqual(page.count('src="acf-profiles.js"'), 1)
             self.assertEqual(page.count('href="acf-profiles.css"'), 1)
             self.assertTrue((root / 'acf-profiles.js').is_file())
-            self.assertEqual(json.loads((root / 'mandatory.json').read_text()), {'resize': 'remote'})
+            self.assertEqual(json.loads((root / 'mandatory.json').read_text()), {'resize': 'remote', 'bell': 'off'})
             self.assertIn('url=vnc.html', (root / 'index.html').read_text())
 
     def test_remote_resize_preserves_other_mandatory_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'vnc.html').write_text('<html><head></head><body></body></html>')
-            (root / 'mandatory.json').write_text('{"resize":"scale","view_only":true}')
+            (root / 'mandatory.json').write_text('{"resize":"scale","view_only":true,"bell":"on"}')
             installer.install(root)
             installer.install(root)
             self.assertEqual(json.loads((root / 'mandatory.json').read_text()),
-                             {'resize': 'remote', 'view_only': True})
+                             {'resize': 'remote', 'view_only': True, 'bell': 'off'})
 
     def test_legacy_display_scales_until_tigervnc_is_installed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -297,11 +327,11 @@ class NoVNCInstallTests(unittest.TestCase):
             with patch.object(installer.shutil, 'which', side_effect=lambda name: name if name in binaries else None):
                 installer.install(root, desktop)
                 for webroot in (root, desktop):
-                    self.assertEqual(json.loads((webroot / 'mandatory.json').read_text()), {'resize': 'scale'})
+                    self.assertEqual(json.loads((webroot / 'mandatory.json').read_text()), {'resize': 'scale', 'bell': 'off'})
                 binaries.add('Xtigervnc')
                 installer.install(root, desktop)
                 for webroot in (root, desktop):
-                    self.assertEqual(json.loads((webroot / 'mandatory.json').read_text()), {'resize': 'remote'})
+                    self.assertEqual(json.loads((webroot / 'mandatory.json').read_text()), {'resize': 'remote', 'bell': 'off'})
 
     def test_unexpected_upstream_page_fails_build_instead_of_omitting_toolbar(self):
         with tempfile.TemporaryDirectory() as directory:

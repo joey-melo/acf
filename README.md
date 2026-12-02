@@ -54,6 +54,13 @@ destination is left untouched and reported as a conflict.
 5. Press Enter to attach a plain terminal, `v` for all service addresses, or `a`
    for browser/file URLs.
 
+The chosen name is also the sandbox's hostname: a project named
+`multiplayer-dot` shows `root@multiplayer-dot` in its terminal. Its Files browser
+tab is titled `multiplayer-dot | Files`, including when browsing subfolders.
+For existing sandboxes, **Apply settings** recreates the containers with the new
+hostname while retaining saved volumes; active sessions stop during recreation.
+The Files title update only needs **Sync** followed by a page reload.
+
 Missing runtime and guard images build automatically. The first build downloads
 system packages, browsers, and agent CLIs and can take several minutes.
 Before each new environment is created, ACF installs the latest stable Codex and
@@ -619,6 +626,13 @@ to the local proxy. Browser processes briefly restart during a mode change,
 keeping their profiles and requesting restoration of their tabs. Agent sessions
 and the desktop stay running; intentionally stopped browser profiles stay stopped.
 These service and profile choices are restored when the environment starts again.
+
+Sandboxes are silent by default: Chromium audio is muted in both browser profiles,
+the desktop browser, and manual Chromium launches. Browser/Desktop noVNC bells,
+X11 bells, and terminal bells are disabled. This applies in both direct and Caido
+modes. Sync (`u`) installs these defaults in existing sandboxes and silences active
+tmux sessions. Reload any open noVNC pages and restart already-open browsers to
+pick up their sound settings; new sandboxes start with them already applied.
 
 The file explorer uses Rookgaard's interface: a folder tree,
 breadcrumbs, file details, text previews, rendered/raw Markdown, copy contents,

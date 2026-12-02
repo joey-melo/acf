@@ -23,6 +23,28 @@ spec.loader.exec_module(explorer)
 
 
 class FileExplorerDefaults(unittest.TestCase):
+    def test_page_title_uses_project_name_and_falls_back_without_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, title in (("multiplayer-dot", "multiplayer-dot | Files"), ("", "ACF | Files")):
+                with self.subTest(name=name), mock.patch.dict(os.environ, {"ACF_PROJECT": name}):
+                    server = explorer.FileExplorerServer(("127.0.0.1", 0), root=directory)
+                    try:
+                        self.assertIn(f"<title>{title}</title>".encode(), server.html)
+                    finally:
+                        server.server_close()
+
+    def test_project_name_is_html_text_and_cannot_escape_the_title(self):
+        name = '</title><script id="injected">alert(1)</script>&'
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.dict(os.environ, {"ACF_PROJECT": name}):
+            server = explorer.FileExplorerServer(("127.0.0.1", 0), root=directory)
+            try:
+                self.assertIn(b'<title>&lt;/title&gt;&lt;script id=&quot;injected&quot;&gt;alert(1)'
+                              b'&lt;/script&gt;&amp; | Files</title>', server.html)
+                self.assertNotIn(b'<script id="injected">', server.html)
+            finally:
+                server.server_close()
+
     def test_acf_service_starts_on_port_8081_without_credentials(self):
         with mock.patch.dict(os.environ, {}, clear=True), \
                 mock.patch.object(explorer.sys, "argv", ["files.py"]), \
@@ -44,13 +66,14 @@ class FileExplorerHTTP(unittest.TestCase):
         self.root = self.base / "filesystem"
         self.root.mkdir()
         self.html = self.base / "explorer.html"
-        self.html.write_text("<!doctype html><title>File explorer fixture</title>")
+        self.html.write_text("<!doctype html><title>ACF | Files</title><p>File explorer fixture</p>")
         self.logs = io.StringIO()
         capture = contextlib.redirect_stderr(self.logs)
         capture.__enter__()
         self.addCleanup(capture.__exit__, None, None, None)
-        self.server = explorer.FileExplorerServer(
-            ("127.0.0.1", 0), root=self.root, html_path=self.html)
+        with mock.patch.dict(os.environ, {"ACF_PROJECT": "multiplayer-dot"}):
+            self.server = explorer.FileExplorerServer(
+                ("127.0.0.1", 0), root=self.root, html_path=self.html)
         self.thread = threading.Thread(target=self.server.serve_forever,
                                        kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
@@ -301,6 +324,7 @@ class FileExplorerHTTP(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertIn("text/html", headers["content-type"])
                 self.assertIn(b"File explorer fixture", body)
+                self.assertIn(b"<title>multiplayer-dot | Files</title>", body)
         listing = self.api("list", virtual_folder)
         self.assertEqual(listing["path"], virtual_folder)
         self.assertEqual(listing["parent"], "/")

@@ -13,6 +13,7 @@ from install_browser_policy import current_mode
 
 LOCK = Path('/run/acf/browser-mode.lock')
 PROC = Path('/proc')
+SILENT_ARGUMENTS = ('--mute-audio',)
 PROXY_ARGUMENTS = (
     '--proxy-server=http://127.0.0.1:8080', '--proxy-bypass-list=<-loopback>',
     '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
@@ -38,7 +39,7 @@ def clean_arguments(arguments):
             skip = False
             continue
         key, separator, _ = argument.partition('=')
-        if key in ROUTING_FLAGS:
+        if key in ROUTING_FLAGS or key == '--mute-audio':
             skip = not separator and key in VALUE_FLAGS
             continue
         result.append(argument)
@@ -63,7 +64,7 @@ def launch(command):
     # Keep the shared lock through the shell wrapper's second execution, until
     # the child is a native Chromium process that transitions can discover.
     with routing_lock():
-        command = [command[0], *routing_arguments(), *clean_arguments(command[1:])]
+        command = [command[0], *routing_arguments(), *SILENT_ARGUMENTS, *clean_arguments(command[1:])]
         environment = {**os.environ, 'ACF_BROWSER_MODE_WRAPPED': '1'}
         child = subprocess.Popen(command, env=environment)
         deadline = time.monotonic() + 15
@@ -201,7 +202,7 @@ def restart_browsers(instances, enabled):
                 arguments.append('--restore-last-session')
         # Bypass the wrapper only while the exclusive lock remains held. The
         # selected routing arguments and policy already agree at this point.
-        command = [instance['arguments'][0], *routing_arguments(enabled), *arguments]
+        command = [instance['arguments'][0], *routing_arguments(enabled), *SILENT_ARGUMENTS, *arguments]
         environment = dict(instance['environment'])
         environment.pop('ACF_BROWSER_MODE_WRAPPED', None)
         subprocess.Popen(command, env=environment,
