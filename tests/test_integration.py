@@ -161,6 +161,8 @@ enabled = []
                     self.assertTrue(all(m['Type'] == 'volume' for m in obj['Mounts']))
                     self.assertIn('NET_RAW', {cap.removeprefix('CAP_') for cap in obj['HostConfig']['CapDrop']})
                     self.assertEqual(manager.doctor()[0]['issues'], [])
+                    self.assertEqual(obj['Config']['Hostname'], 'alpha')
+                    self.assertEqual(manager.exec('alpha', ['hostname'], interactive=False).stdout.strip(), 'alpha')
                     self.assertEqual(manager.exec('alpha', ['id', '-u'], interactive=False).stdout.strip(), '0')
                     self.assertEqual(manager.exec('alpha', ['sudo', '-u', 'agent', 'sudo', '-n', 'id', '-u'], interactive=False).stdout.strip(), '0')
                 with self.subTest('checkout custom tools copy on create and update through sync'):

@@ -8,7 +8,7 @@ import subprocess
 import time
 
 from browser_trust import ensure_caido_trust
-from browser_mode import PROXY_ARGUMENTS, routing_arguments
+from browser_mode import PROXY_ARGUMENTS, SILENT_ARGUMENTS, routing_arguments
 from install_browser_policy import current_mode
 
 PROFILES = {
@@ -22,7 +22,7 @@ def launch_arguments(profile):
     setting = PROFILES[profile]
     return ['chromium', '--no-sandbox', '--test-type', '--disable-dev-shm-usage', '--no-first-run',
             '--no-default-browser-check', '--password-store=basic', '--start-maximized',
-            '--hide-crash-restore-bubble', '--restore-last-session', *routing_arguments(),
+            '--hide-crash-restore-bubble', '--restore-last-session', *routing_arguments(), *SILENT_ARGUMENTS,
             '--class=' + setting['class'],
             '--user-data-dir=/root/.config/acf/chromium-' + profile,
             '--remote-debugging-address=127.0.0.1',

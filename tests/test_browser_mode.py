@@ -89,9 +89,30 @@ class BrowserDiscoveryTests(unittest.TestCase):
 
     def test_route_arguments_are_removed_without_expanding_literal_urls(self):
         arguments = ['--proxy-server', 'http://old:8080', '--host-resolver-rules=MAP * ~NOTFOUND',
-                     '--no-proxy-server', '--proxy-auto-detect', '--disable-quic',
+                     '--no-proxy-server', '--proxy-auto-detect', '--disable-quic', '--mute-audio=false',
                      '--user-data-dir=/tmp/profile with spaces', 'https://example.test/?$(literal)']
         self.assertEqual(browser_mode.clean_arguments(arguments), arguments[-2:])
+
+    def test_wrapper_and_route_changes_keep_audio_muted_and_urls_literal(self):
+        url = 'https://example.test/?--mute-audio=false&value=$(literal)'
+        original = ['/usr/bin/chromium', '--headless', '--mute-audio=false', '--mute-audio', url]
+        instance = {'arguments': original, 'environment': {'HOME': '/home/agent'},
+                    'uid': 1000, 'gid': 1000, 'groups': [1000], 'cwd': '/tmp'}
+        for enabled in (True, False):
+            with self.subTest(caido=enabled), \
+                    patch.object(browser_mode, 'routing_lock', return_value=nullcontext()), \
+                    patch.object(browser_mode, 'current_mode', return_value=enabled), \
+                    patch.object(browser_mode.subprocess, 'Popen',
+                                 return_value=Mock(poll=Mock(return_value=0), wait=Mock(return_value=0))) as spawn:
+                self.assertEqual(browser_mode.launch(original), 0)
+                browser_mode.restart_browsers([instance], enabled)
+            self.assertEqual(len(spawn.call_args_list), 2)
+            for call in spawn.call_args_list:
+                command = call.args[0]
+                self.assertEqual(command.count('--mute-audio'), 1)
+                self.assertNotIn('--mute-audio=false', command)
+                self.assertEqual(command[-1], url)
+                self.assertTrue(set(browser_mode.routing_arguments(enabled)).issubset(command))
 
     def test_relaunch_preserves_owner_environment_and_headless_mode(self):
         instance = {'pid': 1, 'arguments': ['/usr/lib/chromium/chromium', '--headless',
@@ -102,6 +123,7 @@ class BrowserDiscoveryTests(unittest.TestCase):
             browser_mode.restart_browsers([instance], False)
         command = launch.call_args.args[0]
         self.assertEqual(command[1], '--no-proxy-server')
+        self.assertIn('--mute-audio', command)
         self.assertIn('--headless', command)
         self.assertNotIn('--restore-last-session', command)
         self.assertNotIn('--proxy-server=http://old:8080', command)

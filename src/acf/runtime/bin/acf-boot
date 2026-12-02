@@ -3,5 +3,6 @@ set -eu
 /usr/bin/python3 /opt/acf/install_codex_config.py
 /usr/bin/python3 /opt/acf/install_browser_policy.py
 /usr/bin/python3 /opt/acf/install_novnc.py
+/usr/bin/python3 /opt/acf/install_sound_defaults.py
 if [ "$#" -gt 0 ]; then exec "$@"; fi
 exec /usr/bin/python3 /opt/acf/supervisor.py

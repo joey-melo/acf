@@ -103,6 +103,7 @@ class ManagerTests(unittest.TestCase):
         self.assertNotIn("/var/run/docker.sock", " ".join(args))
         self.assertNotIn("unconfined", " ".join(args))
         self.assertEqual(args[args.index("--network") + 1], "container:" + self.manager.names("demo")[1])
+        self.assertNotIn("--hostname", args)
         self.assertEqual(args[args.index("--restart") + 1], "no")
         mounts = [args[index + 1] for index, value in enumerate(args) if value == "--mount"]
         self.assertEqual(len(mounts), len(VOLUMES))
@@ -328,6 +329,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_guard_is_only_network_admin_and_ports_default_to_host_interfaces(self):
         args = self.manager.guard_args("demo", self.settings, "network", "172.30.0.0/24", "172.30.0.1")
+        self.assertEqual(args[args.index("--hostname") + 1], "demo")
         self.assertIn("--read-only", args)
         self.assertIn("no-new-privileges", args)
         self.assertNotIn("--privileged", args)
@@ -672,6 +674,10 @@ class ManagerTests(unittest.TestCase):
                             if call.args[-1] == '/opt/acf/install_codex_config.py')
         self.assertLess(install, codex_config)
         self.assertLess(codex_config, transfer)
+        sound_defaults = next(i for i, call in enumerate(calls)
+                              if call.args[-1] == '/opt/acf/install_sound_defaults.py')
+        self.assertLess(install, sound_defaults)
+        self.assertLess(sound_defaults, transfer)
         mode_switch = next(i for i, call in enumerate(calls) if call.args[-2:] == ('stop', 'caido'))
         settings_copy = next(i for i, call in enumerate(calls) if call.args[-1] == f'{container}:/opt/acf/service-settings.json')
         seed = next(i for i, call in enumerate(calls) if call.args[-2:] == ('/opt/acf/service_state.py', 'seed'))

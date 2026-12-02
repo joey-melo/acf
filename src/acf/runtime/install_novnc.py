@@ -28,6 +28,9 @@ def install(webroot, desktop_webroot=None):
     legacy_display = (not shutil.which('Xtigervnc')
                       and shutil.which('Xvfb') and shutil.which('x11vnc'))
     settings['resize'] = 'scale' if legacy_display else 'remote'
+    # noVNC renders remote X/terminal bells as browser audio. Keep both web
+    # desktops silent even when a client has an older saved bell preference.
+    settings['bell'] = 'off'
     settings_path.write_text(json.dumps(settings) + '\n')
     # Direct host:port access opens the same one-connection browser page.
     index = webroot / 'index.html'

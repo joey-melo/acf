@@ -6,6 +6,7 @@ import codecs
 import contextlib
 import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from html import escape
 import json
 import os
 from pathlib import Path
@@ -69,7 +70,12 @@ class FileExplorerServer(ThreadingHTTPServer):
         if not self.root.is_dir():
             raise ValueError("File explorer root must be a directory")
         self.html_path = Path(html_path or Path(__file__).with_name("files.html"))
-        self.html = self.html_path.read_bytes()
+        project = os.environ.get("ACF_PROJECT") or "ACF"
+        # Render only HTML text, never JavaScript, and retain the sandbox title
+        # on every direct directory/file URL before the client starts.
+        self.html = self.html_path.read_bytes().replace(
+            b"<title>ACF | Files</title>",
+            f"<title>{escape(project)} | Files</title>".encode("utf-8"), 1)
         # Serve only these bundled assets, never a requested filesystem path.
         self.assets = {
             route: ((Path(__file__).parent / relative).read_bytes(), content_type)

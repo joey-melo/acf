@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import shutil
 
-from browser_mode import PROXY_ARGUMENTS, routing_arguments
+from browser_mode import PROXY_ARGUMENTS, SILENT_ARGUMENTS, routing_arguments
 from browser_trust import ensure_caido_trust
 from install_browser_policy import current_mode
 
@@ -45,7 +45,7 @@ def browser_arguments(urls=()):
     return ['chromium', '--no-sandbox', '--test-type', '--disable-dev-shm-usage',
             '--no-first-run', '--no-default-browser-check', '--password-store=basic',
             '--user-data-dir=/root/.config/acf/chromium-desktop',
-            '--restore-last-session', *routing_arguments(), *(urls or ('about:blank',))]
+            '--restore-last-session', *routing_arguments(), *SILENT_ARGUMENTS, *(urls or ('about:blank',))]
 
 
 def launch_browser(urls=()):
