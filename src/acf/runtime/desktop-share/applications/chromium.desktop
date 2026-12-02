@@ -2,7 +2,7 @@
 Version=1.0
 Type=Application
 Name=Web Browser
-Comment=Open Chromium through Caido
+Comment=Open Chromium using the environment's browser routing mode
 Exec=/opt/acf/bin/acf-desktop-browser %U
 TryExec=/opt/acf/bin/acf-desktop-browser
 Icon=chromium

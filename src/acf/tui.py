@@ -5,18 +5,18 @@ from __future__ import annotations
 import copy
 import curses
 import locale
-import re
 import sys
 import textwrap
 import threading
 import time
 import unicodedata
 from typing import Any, Callable
-from urllib.parse import urlsplit, urlunsplit
 
 from .config import ConfigError, validate_name, validate_settings
-from .services import LOCAL_PORTS
-from .wizard import STEPS, field_value, input_value, parse_value, review_lines
+from .runtime.service_display import (SERVICE_LABELS, clean, field, service_controls,
+                                      service_entries, service_label, service_lines)
+from .wizard import (STEPS, InlineEdit, SetupMenu, field_choices, field_label,
+                     field_value, input_value, parse_value, review_sections)
 
 
 HELP = """ACF — Agent Containment Facility
@@ -25,7 +25,7 @@ Up / Down, j / k   Select an environment
 Enter              Attach to its persistent tmux terminal
 x / c              Launch Codex / Claude Code
 o / g              Launch OpenRouter / GLM
-n                  Create an environment with the setup wizard
+n                  Create an environment with the setup menu
 s                  Start or stop the selected environment
 r                  Restart the selected environment
 u                  Synchronize instructions, skills, custom tools and credentials
@@ -47,17 +47,25 @@ Manage environments here; run project commands in their terminals.
 
 Actions menu (m): use arrows + Enter, or the displayed shortcut.
 Services panel: Up/Down selects; Enter/s toggles; + starts; - stops.
+Caido switches browser proxying on/off and saves that setting for the environment.
+Switching Caido briefly restarts browsers to apply the route to every connection.
 Page Up/Down scrolls endpoints. Service actions require a running environment.
 Build images; diagnostics; container settings and API credentials;
 apply configuration; logs; import/export files; service addresses; permanent deletion.
-The setup wizard starts with config.toml defaults; s skips setup and uses them.
-Wizard and container edits are saved only for that container.
+Setup opens with settings sections; c continues immediately with your defaults.
+Enter toggles yes/no, cycles choices, or edits a value in its row.
+While editing: type to replace; Enter saves; Escape restores; Ctrl-U clears.
+Left/Right moves the cursor while editing, or switches menus otherwise.
+Tab / Shift-Tab switches setup menus when not editing.
+1–5 opens any section; r reviews; F10/c continues with the current settings.
+Escape returns to Main; Escape on Main cancels setup.
+Setup and container edits are saved only for that container.
 Edit config.toml directly to change defaults for future containers.
 """
 
 # shortcut, label, action identifier, requires selected project
 ACTIONS = (
-    ("n", "Create environment (setup wizard)", "create", False),
+    ("n", "Create environment (setup menu)", "create", False),
     ("a", "Service addresses", "access", True),
     ("i", "Environment details", "details", True),
     ("t", "Start/stop services and endpoints", "services", True),
@@ -74,121 +82,72 @@ ACTIONS = (
     ("d", "Delete environment and all data", "purge", True),
 )
 
-# Remove whole escape sequences before stripping control characters, including
-# OSC hyperlinks / clipboard controls and C1 control-sequence variants.
-_ESCAPES = re.compile(
-    r"(?:\x1b\]|\x9d).*?(?:\x07|\x1b\\|\x9c|$)"
-    r"|(?:\x1b[P^_]|[\x90\x98\x9e\x9f]).*?(?:\x1b\\|\x9c|$)"
-    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
-    r"|\x1b[ -/]*[@-~]",
-    re.DOTALL,
-)
+def cell_width(text: str) -> int:
+    return sum(0 if unicodedata.combining(char) else
+               2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in text)
 
 
-def clean(value: Any) -> str:
-    """Render untrusted container text without terminal controls or bidi tricks."""
-    text = _ESCAPES.sub("", str(value))
-    return "".join(c for c in text if c.isprintable() and unicodedata.category(c) != "Cf")
+def clip_cells(text: str, width: int, *, ellipsis: bool = True) -> str:
+    """Fit setup labels and values without overwriting the adjacent column."""
+    text = clean(text)
+    if cell_width(text) <= width:
+        return text
+    result, used = "", 0
+    for char in text:
+        size = cell_width(char)
+        if used + size > width - int(ellipsis):
+            break
+        result += char
+        used += size
+    return result + ("…" if ellipsis and width > 0 else "")
 
 
-def field(value: Any, default: str = "—") -> str:
-    return clean(value) if value is not None and value != "" else default
+def wrap_cells(text: str, width: int) -> list[str]:
+    """Wrap review values without truncating paths or wide characters."""
+    remaining, lines = clean(text), []
+    while cell_width(remaining) > width:
+        piece = clip_cells(remaining, width, ellipsis=False)
+        boundary = piece.rfind(" ")
+        if boundary > 0:
+            piece = piece[:boundary]
+        lines.append(piece)
+        remaining = remaining[len(piece):].lstrip()
+    return [*lines, remaining]
 
 
-def service_entries(project: dict[str, Any]) -> list[dict[str, str]]:
-    """Show service states and only active addresses, hiding desktop internals."""
-    reported = project.get("service_items")
-    if isinstance(reported, list):
-        entries = [{key: clean(item.get(key, "")) for key in ("name", "state", "protocol", "address", "scope", "port")}
-                   for item in reported if isinstance(item, dict)]
+def setup_review_rows(settings: dict, width: int) -> list[tuple[int | None, str]]:
+    """Pair short sections on wide screens; keep full values at any width."""
+    def section_rows(section: tuple, columns: int) -> list[tuple[int | None, str]]:
+        title, entries = section
+        label_width = min(max(cell_width(label) for label, _ in entries), max(10, columns // 2 - 1))
+        value_width = columns - label_width - 4
+        rows = [(None, title)]
+        for label, value in entries:
+            labels, values = wrap_cells(label, label_width), wrap_cells(value, value_width)
+            for line in range(max(len(labels), len(values))):
+                label = labels[line] if line < len(labels) else ""
+                value = values[line] if line < len(values) else ""
+                rows.append((-1, "  " + label + " " * (label_width - cell_width(label)) + "  " + value))
+        return rows
+
+    sections = review_sections(settings)
+    rows = []
+    if width >= 68:
+        column_width = (width - 4) // 2
+        for left, right in (sections[:2], sections[2:4]):
+            first, second = section_rows(left, column_width), section_rows(right, column_width)
+            for line in range(max(len(first), len(second))):
+                a = first[line][1] if line < len(first) else ""
+                b = second[line][1] if line < len(second) else ""
+                rows.append((None if line == 0 else -1, a + " " * (column_width + 4 - cell_width(a)) + b))
+            rows.append((-1, ""))
+        rows.extend(section_rows(sections[-1], width))
     else:
-        urls = project.get("urls")
-        entries = [{"name": "desktop-http" if clean(name).lower() == "desktop" else clean(name),
-                    "state": "running" if project.get("status") == "running" else "stopped",
-                    "address": clean(address), "scope": "published"}
-                   for name, address in urls.items()] if isinstance(urls, dict) else []
-
-    hidden = {"browser-primary", "browser-secondary", "vnc", "vnc-primary", "vnc-secondary",
-              "desktop", "desktop-primary", "desktop-secondary", "window-manager",
-              "window-manager-primary", "window-manager-secondary", "desktop-display",
-              "desktop-session", "desktop-vnc"}
-    browser_names = {"novnc": 0, "novnc-primary": 1, "novnc-secondary": 2}
-    managed = {"caido": "caido", "files": "files", "desktop-http": "desktop", "browser": "browser",
-               **{name: "browser" for name in browser_names}}
-    controls = {item["name"]: item for item in service_controls(project)}
-    browser_ports = {str(port) for port in LOCAL_PORTS}
-    entries = [item for item in entries if (item.get("address") or item["name"].lower() in managed
-               or (item.get("protocol") in {"http", "https", "tcp"} and item.get("scope") != "process"))
-               and item["name"].lower() not in hidden
-               and not (item.get("scope") == "local" and item.get("port") in browser_ports)]
-    browsers = [item for item in entries if item["name"].lower() in browser_names]
-    browser = min(browsers, key=lambda item: browser_names[item["name"].lower()]) if browsers else None
-    visible, represented = [], set()
-    for item in entries:
-        name = item["name"]
-        logical = managed.get(name.lower())
-        if name.lower() in browser_names:
-            if item is not browser:
-                continue
-            item["name"] = "Browser"
-            try:
-                url = urlsplit(item["address"])
-                if url.scheme in {"http", "https"} and url.netloc:
-                    item["address"] = urlunsplit((url.scheme, url.netloc, "/", "", ""))
-            except ValueError:
-                pass
-        elif name.lower() == "desktop-http":
-            item["name"] = "Desktop"
-        else:
-            item["name"] = name[:1].upper() + name[1:]
-        if logical:
-            represented.add(logical)
-            if logical in controls:
-                item["state"] = controls[logical]["state"]
-        visible.append(item)
-    for name, item in controls.items():
-        if name not in represented:
-            visible.append({"name": item["label"], "state": item["state"], "address": "", "scope": "published"})
-
-    environment_stopped = project.get("status") not in (None, "", "unknown", "running")
-    for item in visible:
-        running = not environment_stopped and item.get("state", "").lower() in {"running", "listening", "ready", "healthy"}
-        item["state"] = "running" if running else "stopped"
-        if not running:
-            item["address"] = ""
-
-    def order(item):
-        return (item["state"] != "running", item.get("scope") != "published")
-    return sorted(visible, key=order)
-
-
-def service_label(item: dict[str, str]) -> str:
-    return field(item.get("name"), "Unnamed service") + f" ({item['state']})"
-
-
-def service_lines(project: dict[str, Any]) -> list[str]:
-    """One service per row; stopped services have no connection address."""
-    lines = [service_label(item) + (" " + item["address"] if item.get("address") else "")
-             for item in service_entries(project)]
-    return lines or ["No services reported."]
-
-
-SERVICE_LABELS = {"caido": "Caido", "files": "Files", "browser": "Browser", "desktop": "Desktop"}
-
-
-def service_controls(project: dict[str, Any]) -> list[dict[str, str]]:
-    """Only expose the logical services supported by ACF's control API."""
-    entries = project.get("service_controls")
-    if not isinstance(entries, list):
-        return []
-    controls = {}
-    for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or entry["name"] not in SERVICE_LABELS:
-            continue
-        name = entry["name"]
-        controls[name] = {"name": name, "label": SERVICE_LABELS[name],
-                          "state": clean(entry.get("state", "unknown")).lower()}
-    return [controls[name] for name in SERVICE_LABELS if name in controls]
+        for section in sections:
+            if rows:
+                rows.append((-1, ""))
+            rows.extend(section_rows(section, width))
+    return rows
 
 
 def service_panel_data(project: dict[str, Any], name: str) -> dict[str, Any]:
@@ -206,7 +165,15 @@ def service_panel_data(project: dict[str, Any], name: str) -> dict[str, Any]:
 
 def service_panel_rows(project: dict[str, Any]) -> list[tuple[str, str | None]]:
     controls = service_controls(project)
-    rows = [(f"{item['label']}  {item['state']}", item["name"]) for item in controls]
+    rows = []
+    for item in controls:
+        if item['name'] == 'caido' and type(item.get('enabled')) is bool:
+            mode = f"on (all browser traffic proxied; service {item['state']})" if item['enabled'] else 'off (direct browser connections)'
+            rows.append((f"Caido browser proxy  {mode}", 'caido'))
+        else:
+            rows.append((f"{item['label']}  {item['state']}", item['name']))
+    if any(item['name'] == 'caido' and 'enabled' in item for item in controls):
+        rows.append(('Caido changes are saved; switching briefly restarts browsers and restores their tabs.', None))
     if project.get("status") != "running":
         rows += [("Start the environment from the dashboard to manage services.", None)]
     elif not controls:
@@ -368,6 +335,7 @@ class Dashboard:
         self.control_index = 0
         self.control_name: str | None = None
         self.reveal_control = False
+        self.setup_menu: SetupMenu | None = None
 
     def selected_control(self, controls: list[dict[str, str]]) -> dict[str, str] | None:
         if not controls:
@@ -408,6 +376,9 @@ class Dashboard:
             pass
 
     def draw(self, *, refresh: bool = True) -> None:
+        if self.setup_menu is not None:
+            self.draw_setup(refresh=refresh)
+            return
         state = self.model.snapshot()
         projects = state["projects"]
         current = self.current(projects)
@@ -531,6 +502,149 @@ class Dashboard:
         if refresh:
             self.screen.refresh()
 
+    def draw_setup(self, *, refresh: bool = True) -> None:
+        """Render a BIOS-style menu, keeping the selected field in view."""
+        menu = self.setup_menu
+        if menu is None:
+            return
+        height, width = self.screen.getmaxyx()
+        self.screen.erase()
+        self.put(0, 0, " ACF SETUP UTILITY ".ljust(width - 1), curses.A_REVERSE | curses.A_BOLD)
+        if height < 10 or width < 40:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            self.put(2, 1, "Resize to at least 40 × 10.")
+            self.put(height - 1, 1, "Esc: cancel edit" if menu.edit else "Esc: back / cancel")
+            if refresh:
+                self.screen.refresh()
+            return
+        scope = "This container only" if width < 60 else "Settings for this container only"
+        self.put(1, 1, clip_cells(f"{menu.name}  |  {scope}", width - 3), curses.A_DIM)
+
+        # Slide the tab bar on narrow terminals so the active tab stays visible.
+        tabs = [f" {number if 0 < number <= len(STEPS) else 'r' if number else '0'} {title} "
+                for number, title in enumerate(menu.tabs)]
+        active_start = sum(len(tab) for tab in tabs[:menu.page])
+        tab_offset = max(0, active_start + len(tabs[menu.page]) - (width - 2))
+        position = -tab_offset
+        for number, tab in enumerate(tabs):
+            visible = tab[max(0, -position):max(0, width - 2 - position)]
+            if visible:
+                self.put(2, 1 + max(0, position), visible,
+                         curses.A_REVERSE | curses.A_BOLD if number == menu.page else curses.A_DIM)
+            position += len(tab)
+
+        title = STEPS[menu.page - 1][0] if 0 < menu.page <= len(STEPS) else menu.tabs[menu.page]
+        self.put(3, 1, ("┌─ " + title + " ").ljust(width - 3, "─") + "┐", curses.A_BOLD)
+        bottom = height - (3 if menu.reviewing else 5)
+        available = max(1, bottom - 4)
+        rows = []
+        cursor = None
+        if menu.reviewing:
+            rows = setup_review_rows(menu.settings, width - 8)
+        elif menu.selected_field:
+            fields = STEPS[menu.page - 1][1]
+            label_width = min(max(cell_width(field_label(item)) for item in fields), (width - 10) // 2, 32)
+            value_x = 5 + label_width + 2
+            value_width = width - value_x - 6
+            for index, item in enumerate(fields):
+                label = clip_cells(field_label(item), label_width)
+                prefix = "> " if index == menu.selected else "  "
+                value = clip_cells(field_value(menu.settings, item), value_width)
+                if index == menu.selected and menu.edit:
+                    edit = menu.edit
+                    edit_width = min(value_width, 12) if item[3] in ("number", "integer") or item[:2] in (
+                        ("environment", "memory"), ("environment", "shm_size")) else value_width
+                    shown = "*" * len(edit.value) if item[3] == "secret" else edit.value
+                    start = 0
+                    while cell_width(shown[start:edit.cursor]) >= edit_width:
+                        start += 1
+                    value = clip_cells(shown[start:], edit_width, ellipsis=False)
+                    cursor = (len(rows), value_x + 1 + cell_width(shown[start:edit.cursor]))
+                    # A fixed-width editor makes the active value easy to locate.
+                    value += " " * (edit_width - cell_width(value))
+                rows.append((index, prefix + label + " " * (label_width - cell_width(label)) + f"  [{value}]"))
+                if index == menu.selected and menu.edit and menu.edit.error and available >= 3:
+                    error_lines = textwrap.wrap("! " + menu.edit.error, width - 8)
+                    rows.extend((None, "  " + line) for line in error_lines[:available - 1])
+        else:
+            for index, line in enumerate(menu.rows()):
+                if index in (len(STEPS), menu.continue_index):
+                    rows.append((None, ""))
+                prefix = "> " if index == menu.selected else "  "
+                pieces = textwrap.wrap(clean(line), width - 8, replace_whitespace=False,
+                                       drop_whitespace=True, break_on_hyphens=False) or [""]
+                rows.extend((index, (prefix if part == 0 else "  ") + piece)
+                            for part, piece in enumerate(pieces))
+        if not menu.reviewing:
+            positions = [index for index, (item, _) in enumerate(rows) if item == menu.selected]
+            start, end = positions[0], positions[-1]
+            # Keep validation guidance alongside the editor, including when the
+            # selected field was at the bottom of the visible area.
+            while menu.edit and end + 1 < len(rows) and rows[end + 1][0] is None:
+                end += 1
+            # A wrapped field may be taller than a small terminal's body. Keep
+            # its label anchored instead of alternating between its ends.
+            if end - start + 1 > available or start < menu.offset:
+                menu.offset = start
+            elif end >= menu.offset + available:
+                menu.offset = max(start, end - available + 1)
+        menu.offset = max(0, min(menu.offset, max(0, len(rows) - available)))
+        for row in range(4, bottom):
+            self.put(row, 1, "│", curses.A_DIM)
+            self.put(row, width - 2, "│", curses.A_DIM)
+        for row, (index, line) in enumerate(rows[menu.offset:menu.offset + available], 4):
+            selected = not menu.reviewing and index == menu.selected
+            self.put(row, 3, line + " " * max(0, width - 6 - cell_width(line)),
+                     curses.A_REVERSE if selected and not menu.edit else
+                     curses.A_BOLD if selected or index is None else 0)
+            if selected and menu.edit:
+                self.put(row, value_x, line[4 + label_width:],
+                         curses.A_REVERSE if menu.edit.select_all else curses.A_UNDERLINE)
+        scroll = f" {menu.offset + 1}-{min(len(rows), menu.offset + available)}/{len(rows)} " if len(rows) > available else ""
+        self.put(bottom, 1, "└" + scroll.rjust(width - 4, "─") + "┘", curses.A_DIM)
+        if not menu.reviewing:
+            self.put(height - 4, 1, clip_cells(menu.hint(), width - 3), curses.A_DIM)
+        if menu.edit:
+            edit = menu.edit
+            secret = menu.selected_field[3] == "secret"
+            detail = ("Not saved. Correct value or Esc." if available >= 3 else edit.error) if edit.error else (
+                "Empty keeps the saved key; - clears it. Input is hidden." if secret else
+                "Type to replace the selected value." if edit.select_all else "Editing " + field_label(menu.selected_field))
+            self.put(height - 3, 1, clip_cells(detail, width - 3), curses.A_BOLD if edit.error else curses.A_DIM)
+            self.put(height - 2, 1, "←→ move · Home/End · Ctrl-U clear" if width < 76 else
+                     "←→ move cursor · Home/End · Backspace/Delete · Ctrl-U clear", curses.A_DIM)
+            self.put(height - 1, 1, "Enter save · Esc cancel edit", curses.A_BOLD)
+        else:
+            if not menu.reviewing:
+                self.put(height - 3, 1, clip_cells(self.model.snapshot()["message"], width - 3))
+            enter = "toggle" if menu.selected_field and menu.selected_field[3] == "boolean" else (
+                "cycle" if menu.selected_field and field_choices(menu.selected_field) else
+                "edit" if menu.selected_field else "continue" if menu.page == 0 and menu.selected == menu.continue_index else
+                "cancel" if menu.page == 0 and menu.selected == len(menu.rows()) - 1 else "open")
+            if width >= 76:
+                navigation = "↑↓/PgUp/PgDn scroll · 1-5 edit section · ←→/Tab menus" if menu.reviewing else (
+                    f"↑↓ select · Enter {enter} · ←→/Tab menus · 1-5 section · r review")
+                self.put(height - 2, 1, navigation, curses.A_DIM)
+                self.put(height - 1, 1, "F10/c continue · Esc " + ("cancel" if menu.page == 0 else "Main"), curses.A_BOLD)
+            else:
+                navigation = "↑↓ scroll · 1-5 edit · Tab menus" if menu.reviewing else f"↑↓ select · Enter {enter} · Tab menus"
+                self.put(height - 2, 1, navigation, curses.A_DIM)
+                self.put(height - 1, 1, "c continue · Esc " + ("cancel" if menu.page == 0 else "Main"), curses.A_BOLD)
+        try:
+            curses.curs_set(1 if cursor else 0)
+        except curses.error:
+            pass
+        if cursor:
+            try:
+                self.screen.move(4 + cursor[0] - menu.offset, cursor[1])
+            except curses.error:
+                pass
+        if refresh:
+            self.screen.refresh()
+
     def prompt(self, question: str, initial: str = "", *, secret: bool = False,
                cancel_value: str | None = "") -> str | None:
         value = initial
@@ -580,31 +694,92 @@ class Dashboard:
             except curses.error:
                 pass
 
-    def wizard_field(self, settings: dict, field: tuple) -> None:
-        """Edit one value; Escape returns to the step without changing it."""
-        section, key, label, kind = field
-        value = settings.get(section, {}).get(key, "")
-        initial = "" if kind == "secret" else input_value(value, kind)
-        question = f"{label}:"
-        if kind == "secret":
-            question = f"{label} (Enter keeps, - clears):"
-        while True:
-            answer = self.prompt(question, initial, secret=kind == "secret", cancel_value=None)
-            if answer is None or (kind == "secret" and not answer):
-                return
-            try:
-                changed = copy.deepcopy(settings)
-                changed.setdefault(section, {})[key] = "" if kind == "secret" and answer == "-" else parse_value(answer, kind)
-                validate_settings(changed)
-            except (ConfigError, ValueError, OverflowError):
-                # Do not echo input: it may contain an API credential.
-                self.model.say(f"Invalid {label.lower()}. Check the value and try again; Escape keeps the previous value.")
-                initial = "" if kind == "secret" else answer
-                continue
-            settings.clear()
-            settings.update(changed)
-            self.model.say(f"Updated {label.lower()} for this container.")
+    def save_setup_value(self, menu: SetupMenu, value: Any) -> bool:
+        field = menu.selected_field
+        section, key, _, _ = field
+        changed = copy.deepcopy(menu.settings)
+        changed[section][key] = value
+        try:
+            validate_settings(changed)
+        except ConfigError as exc:
+            # Configuration errors contain instructions, never the entered value.
+            error = "Invalid: " + str(exc).replace(f"{section}.{key}", field_label(field))
+            if menu.edit:
+                menu.edit.error = error
+            else:
+                self.model.say(error)
+            return False
+        menu.settings.clear()
+        menu.settings.update(changed)
+        menu.edit = None
+        self.model.say(f"Updated {field_label(field).lower()}.")
+        return True
+
+    def activate_setup_field(self, menu: SetupMenu) -> None:
+        """Toggle a preset or focus an editor exactly where its value is shown."""
+        field = menu.selected_field
+        section, key, _, kind = field
+        value = menu.settings[section][key]
+        choices = field_choices(field)
+        if kind == "boolean":
+            self.save_setup_value(menu, not value)
+        elif choices:
+            self.save_setup_value(menu, choices[(choices.index(value) + 1) % len(choices)])
+        else:
+            initial = "" if kind == "secret" else clean(input_value(value, kind))
+            menu.edit = InlineEdit(initial, len(initial))
+
+    def handle_setup_edit(self, menu: SetupMenu, key: Any) -> None:
+        """Keep editing keys local so typed text cannot activate menu actions."""
+        edit = menu.edit
+        if key == "\x1b":
+            menu.edit = None
+            self.model.say("Edit cancelled; previous value kept.")
             return
+        height, width = self.screen.getmaxyx()
+        if height < 10 or width < 40:
+            return
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            kind = menu.selected_field[3]
+            if kind == "secret" and not edit.value:
+                menu.edit = None
+                self.model.say("Saved credential kept.")
+                return
+            answer = edit.value if kind == "secret" else edit.value.strip()
+            try:
+                value = "" if kind == "secret" and answer == "-" else parse_value(answer, kind)
+            except (ValueError, OverflowError):
+                edit.error = "Invalid number. Enter a whole number." if kind == "integer" else "Invalid number. Check the value."
+                return
+            self.save_setup_value(menu, value)
+            return
+        if key in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_HOME, curses.KEY_END):
+            if key == curses.KEY_HOME or (key == curses.KEY_LEFT and edit.select_all):
+                edit.cursor = 0
+            elif key == curses.KEY_END or (key == curses.KEY_RIGHT and edit.select_all):
+                edit.cursor = len(edit.value)
+            else:
+                edit.cursor = max(0, min(len(edit.value), edit.cursor + (-1 if key == curses.KEY_LEFT else 1)))
+            edit.select_all = False
+        elif key in (curses.KEY_BACKSPACE, "\x7f", "\b", curses.KEY_DC, "\x15"):
+            if edit.select_all or key == "\x15":
+                edit.value, edit.cursor = "", 0
+            elif key == curses.KEY_DC:
+                edit.value = edit.value[:edit.cursor] + edit.value[edit.cursor + 1:]
+            elif edit.cursor:
+                edit.value = edit.value[:edit.cursor - 1] + edit.value[edit.cursor:]
+                edit.cursor -= 1
+            edit.select_all, edit.error = False, ""
+        elif isinstance(key, str) and len(key) == 1 and key.isprintable():
+            char = clean(key)
+            if not char:
+                return
+            if edit.select_all:
+                edit.value, edit.cursor = "", 0
+            if len(edit.value) < 4096:
+                edit.value = edit.value[:edit.cursor] + char + edit.value[edit.cursor:]
+                edit.cursor += len(char)
+            edit.select_all, edit.error = False, ""
 
     def setup_wizard(self) -> tuple[str, dict] | None:
         """Collect a private settings snapshot, with no writes or Docker calls."""
@@ -628,56 +803,68 @@ class Dashboard:
                 self.model.say("An environment with that name already exists. Choose a different name.")
                 continue
             break
-        settings = copy.deepcopy(defaults)
-        step = 0
+        menu = SetupMenu(name, copy.deepcopy(defaults), defaults)
+        self.setup_menu = menu
+        self.model.say("Defaults loaded. Customize any section, then Continue.")
         try:
             while True:
-                if step == len(STEPS):
-                    title = f"Create {name} — review"
-                    lines = review_lines(name, settings)
-                else:
-                    label, fields = STEPS[step]
-                    title = f"Set up {name} — {step + 1}/{len(STEPS)} {label}"
-                    lines = ["Defaults come from config.toml; changes apply to this container only.",
-                             "Enter: next   number: edit   b: back   Esc: cancel",
-                             "s: Skip wizard and create using config.toml defaults", ""]
-                    lines.extend(f"{number}. {field[2]}: {field_value(settings, field)}"
-                                 for number, field in enumerate(fields, 1))
-                    if step == 3:
-                        lines.extend(["", "Use a path to a key file on this host. Relative paths start at the checkout."])
-                    if step == 4:
-                        lines.extend(["", "Credentials are optional. Existing provider logins remain available.",
-                                      "Keys are hidden while typing. Only enabled integrations receive credentials.",
-                                      "Integration names: codex, claude, openrouter, glm, caido, oob, gmail."])
-                with self.model.lock:
-                    self.model.panel = (title, lines)
-                choice = self.prompt("Choice:", cancel_value=None)
-                if choice is None or choice == "q":
+                self.draw()
+                try:
+                    key = self.screen.get_wch()
+                except curses.error:
+                    continue
+                if menu.edit is not None:
+                    self.handle_setup_edit(menu, key)
+                    continue
+                if key in ("\x1b", "q", "b"):
+                    if menu.page:
+                        menu.open(0)
+                        continue
                     self.model.say("Setup cancelled.")
                     return None
-                if choice.lower() == "s":
-                    return name, copy.deepcopy(defaults)
-                if choice.lower() == "b":
-                    step = max(0, step - 1)
-                    self.panel_offset = 0
+                if key == curses.KEY_RESIZE:
                     continue
-                if not choice or choice.lower() == "n":
-                    if step == len(STEPS):
-                        return name, settings
-                    step += 1
-                    self.panel_offset = 0
+                height, width = self.screen.getmaxyx()
+                if height < 10 or width < 40:
                     continue
-                if choice.isdecimal():
-                    selected = int(choice) - 1
-                    if step == len(STEPS) and 0 <= selected < len(STEPS):
-                        step = selected
-                        self.panel_offset = 0
-                        continue
-                    if step < len(STEPS) and 0 <= selected < len(STEPS[step][1]):
-                        self.wizard_field(settings, STEPS[step][1][selected])
-                        continue
-                self.model.say("Choose a listed field, Enter to continue, s to use defaults, or Escape to cancel.")
+                if key in ("c", "C", curses.KEY_F10):
+                    return name, menu.settings
+                if key in (curses.KEY_LEFT, curses.KEY_BTAB):
+                    menu.open(menu.page - 1)
+                elif key in (curses.KEY_RIGHT, "\t"):
+                    menu.open(menu.page + 1)
+                elif isinstance(key, str) and key in "012345" and len(key) == 1:
+                    menu.open(int(key))
+                elif key in ("r", "R"):
+                    menu.open(len(menu.tabs) - 1)
+                elif key in (curses.KEY_UP, "k", curses.KEY_DOWN, "j", curses.KEY_PPAGE, curses.KEY_NPAGE):
+                    direction = -1 if key in (curses.KEY_UP, "k", curses.KEY_PPAGE) else 1
+                    distance = max(1, height - (7 if menu.reviewing else 9)) if key in (curses.KEY_PPAGE, curses.KEY_NPAGE) else 1
+                    if menu.reviewing:
+                        menu.offset = max(0, menu.offset + direction * distance)
+                    else:
+                        menu.selected = max(0, min(len(menu.rows()) - 1, menu.selected + direction * distance))
+                elif key in (curses.KEY_HOME, curses.KEY_END):
+                    if menu.reviewing:
+                        menu.offset = 0 if key == curses.KEY_HOME else 10**9
+                    else:
+                        menu.selected = 0 if key == curses.KEY_HOME else len(menu.rows()) - 1
+                elif key in ("\n", "\r", curses.KEY_ENTER):
+                    if menu.page == 0:
+                        if menu.selected == menu.continue_index:
+                            return name, menu.settings
+                        if menu.selected == len(menu.rows()) - 1:
+                            self.model.say("Setup cancelled.")
+                            return None
+                        menu.open(menu.selected + 1)
+                    elif not menu.reviewing:
+                        self.activate_setup_field(menu)
         finally:
+            self.setup_menu = None
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
             with self.model.lock:
                 self.model.panel = None
             self.panel_offset = 0
@@ -839,13 +1026,14 @@ class Dashboard:
                     self.model.say("Start the environment from the dashboard before managing services.")
                 elif not selected:
                     self.model.say("No managed service selected. Other endpoints are read-only.")
-                elif selected["state"] not in {"running", "stopped", "failed"}:
+                elif selected["state"] not in {"running", "stopped", "failed"} and 'enabled' not in selected:
                     self.model.say("Service state is unavailable or changing. Refresh before trying again.")
                 else:
+                    active = selected.get('enabled', selected['state'] == 'running')
                     action = "start" if key == "+" else "stop" if key == "-" else (
-                        "stop" if selected["state"] == "running" else "start")
-                    if (action == "start" and selected["state"] == "running") or (
-                            action == "stop" and selected["state"] == "stopped"):
+                        "stop" if active else "start")
+                    if (action == "start" and active and selected['state'] == 'running') or (
+                            action == "stop" and not active and selected["state"] == "stopped"):
                         self.model.say(f"{selected['label']} is already {selected['state']}.")
                     else:
                         name, service_name = panel["name"], selected["name"]

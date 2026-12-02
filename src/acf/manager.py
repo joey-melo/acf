@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from .config import Config, INTERNAL_PORTS, normalize_settings, validate_name
 from .addresses import published_host
+from .agent_image import latest_agent_image
 from .docker import Docker, DockerError
 from .resources import stage_resources
 from .management import copy_files, edit_config, service_urls
@@ -30,10 +31,12 @@ FILE_EXPLORER_ASSETS = (
     "vendor/markdown-it.LICENSE", "vendor/markdown-it.THIRD-PARTY-LICENSES",
 )
 SERVICE_RUNTIME_ASSETS = (
-    'supervisor.py', 'service_report.py', 'desktop.py', 'install_novnc.py',
+    'supervisor.py', 'service_report.py', 'service_endpoints.py', 'service_display.py', 'service_state.py',
+    'desktop.py', 'install_novnc.py',
     'bin/acf-services', 'bin/acf-desktop-browser', 'novnc/profiles.js', 'novnc/profiles.css',
     'desktop-share/applications/chromium.desktop', 'desktop-share/xfce4/helpers/acf-browser.desktop',
 )
+SHARED_SERVICE_MODULES = ('service_endpoints.py', 'service_display.py')
 FILE_EXPLORER_PROBE = """import hashlib, json, sys
 from pathlib import Path
 hashes = {}
@@ -53,8 +56,10 @@ print(json.dumps({'hashes': hashes, 'state': state}))
 def _source_signature(directory=Path(__file__).parent):
     """Identify host code only; edits to config, skills, and tools need no restart."""
     digest = hashlib.sha256()
-    for path in sorted(directory.glob("*.py")):
-        digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
+    sources = [*directory.glob("*.py"),
+               *(path for name in SHARED_SERVICE_MODULES if (path := directory / 'runtime' / name).is_file())]
+    for path in sorted(sources):
+        digest.update(str(path.relative_to(directory)).encode() + b"\0" + path.read_bytes() + b"\0")
     return digest.digest()
 
 
@@ -201,7 +206,7 @@ class Manager:
             args += ["-p", f"{bind}:{mapping['host'] or ''}:{mapping['container']}/tcp"]
         return [*args, self.guard_image]
 
-    def container_args(self, name, settings, state):
+    def container_args(self, name, settings, state, *, image=None):
         container, guard, _ = self.names(name)
         env = settings["environment"]
         args = ["create", "--name", container, *self.labels(name, "environment"),
@@ -218,7 +223,7 @@ class Manager:
         args += ["-e", "ACF_INTEGRATIONS=" + ",".join(settings["integrations"]["enabled"])]
         for key, target in VOLUMES.items():
             args += ["--mount", f"type=volume,source={container}.{key},target={target}"]
-        return [*args, env["image"]]
+        return [*args, image or env["image"]]
 
     def _guard_ready(self, guard):
         deadline = time.monotonic() + 60
@@ -251,7 +256,7 @@ class Manager:
         with self.lock(name):
             return self._start(name)
 
-    def _start(self, name):
+    def _start(self, name, *, prepared_image=None):
         self._require_current_code()
         state = self.state(name)
         if not state:
@@ -267,6 +272,10 @@ class Manager:
             if obj["State"]["Running"] and guard_obj["State"]["Running"]:
                 self.docker.run("stop", container)
             raise DockerError(f"Project {name} is outside its expected network guard. Choose Apply settings in the dashboard to recreate it safely.")
+        if not obj and prepared_image is None:
+            # Refresh before creating a workload, even when its base image is
+            # cached. Existing containers keep their installed CLI versions.
+            prepared_image = latest_agent_image(self.docker, settings["environment"]["image"])
         network, subnet, gateway = self._network(name, settings)
         if not guard_obj:
             # Workloads refer to a concrete guard ID. A missing guard requires recreation.
@@ -280,9 +289,13 @@ class Manager:
                 volume = f"{container}.{suffix}"
                 if not self.owned("volume", volume):
                     self.docker.run("volume", "create", *self.labels(name, "storage"), volume)
-            self.docker.run(*self.container_args(name, settings, state))
+            self.docker.run(*self.container_args(name, settings, state, image=prepared_image))
         # Update the boot/browser code before an older image can launch a browser.
         self._copy_runtime_commands(container)
+        if obj and obj['State']['Running'] and guard_obj and guard_obj['State']['Running']:
+            # Attach/Start can upgrade an already-running legacy supervisor.
+            # Preserve its choices against the old defaults before replacing them.
+            self._control_exec(container, '/usr/bin/python3', '/opt/acf/service_state.py', 'seed')
         self._copy_service_settings(container, self.config.project(name))
         self.docker.run("start", container)
         return self._sync(name)
@@ -328,19 +341,22 @@ class Manager:
             settings = self.config.project(name)
             self._oob_key(settings)
             self.ensure_images(settings)
+            # Resolve/install the new CLIs before removing a working container.
+            # A registry or build failure must leave its current sessions intact.
+            prepared_image = latest_agent_image(self.docker, settings["environment"]["image"])
             self._remove(name)
             state["settings"] = settings
             state.pop("pending_settings", None)
             state["settings_version"] = 2
             self.save(name, state)
-            return self._start(name)
+            return self._start(name, prepared_image=prepared_image)
 
     def sync(self, name):
         with self.lock(name):
             return self._sync(name)
 
     def service(self, name, action, service):
-        """Change one supervised service without changing container defaults."""
+        """Control services, persisting Caido's browser routing mode."""
         if action not in {'start', 'stop'} or service not in CONTROL_LABELS:
             raise DockerError('Choose Start or Stop for Browser, Desktop, Files, or Caido.')
         with self.lock(name):
@@ -352,6 +368,9 @@ class Manager:
             if not self.guard_matches(obj, self.owned('container', guard), guard):
                 raise DockerError('Refusing to control services outside the expected network guard.')
             before = self.details(name)
+            if service == 'caido' and before.get('caido_proxy_control') is not True:
+                raise DockerError('Live Caido switching needs the updated supervisor. Sync, then Stop and Start '
+                                  'this environment once to load it; existing browser sessions will close.')
             available = {item['name'] for item in before.get('service_controls', [])}
             if service not in available:
                 raise DockerError('This environment needs the updated service supervisor. Build container images, '
@@ -359,7 +378,11 @@ class Manager:
             if service == 'desktop' and action == 'start' and not before.get('ports', {}).get('desktop'):
                 raise DockerError('This environment has no Desktop port published. Apply settings from the dashboard '
                                   'when you are ready to restart its sessions.')
-            self._control_exec(container, '/usr/bin/python3', '/opt/acf/bin/acf-services', action, service, timeout=120)
+            self._control_exec(container, '/usr/bin/python3', '/opt/acf/bin/acf-services', action, service,
+                               timeout=240 if service == 'caido' else 120)
+            if service == 'caido':
+                self._save_caido_setting(name, action == 'start')
+                self._copy_service_settings(container, self.config.project(name))
             # The current supervisor acknowledges commands after updating its
             # snapshot. Legacy individual-service commands need one status poll.
             if before.get('control_protocol', 0) < 2:
@@ -374,6 +397,16 @@ class Manager:
                         raise DockerError('The service did not report the requested state. Refresh Services and inspect its logs.')
                     time.sleep(.2)
             return self.details(name)
+
+    def _save_caido_setting(self, name, enabled):
+        """Commit only the live routing setting, retaining other pending edits."""
+        state = self.state(name)
+        if state is None:
+            raise DockerError(f'Unknown project {name}.')
+        for key in ('settings', 'pending_settings'):
+            if key in state:
+                state[key].setdefault('services', {})['caido'] = enabled
+        self.save(name, state)
 
     def _control_exec(self, container, *command, input=None, timeout=None):
         # Every executable in a root-controlled workload may have been replaced.
@@ -406,8 +439,8 @@ class Manager:
             bundle = Path(temporary)
             bundle.chmod(0o755)
             for relative in ("bin/acf-agent", "bin/acf-gmail", "bin/glm", "bin/openrouter",
-                             "bin/acf-boot", "bin/acf-browser", "browser.py", "browser_trust.py",
-                             "install_browser_policy.py", "install_codex_config.py", "common.py", "agent_auth.py", "install_commands.py", "install_user_commands.py",
+                             "bin/acf-boot", "bin/acf-browser", "browser.py", "browser_trust.py", "browser_mode.py",
+                             "install_browser_policy.py", "install_codex_config.py", "common.py", "agent_auth.py", "codex_auth_sync.py", "install_commands.py", "install_user_commands.py",
                              *FILE_EXPLORER_ASSETS, *SERVICE_RUNTIME_ASSETS):
                 target = bundle / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -418,12 +451,37 @@ class Manager:
 
     def _copy_service_settings(self, container, settings):
         # This non-secret file is present before first boot and survives stops.
-        # Sync changes the next-boot defaults without toggling running services.
+        # Desktop is a boot default; Sync also applies Caido's routing mode live.
         with tempfile.TemporaryDirectory(prefix='acf-service-settings-') as temporary:
             path = Path(temporary) / 'service-settings.json'
-            path.write_text(json.dumps({'desktop': settings.get('services', {}).get('desktop', False)}) + '\n')
+            path.write_text(json.dumps({key: settings['services'][key] for key in ('desktop', 'caido')}) + '\n')
             path.chmod(0o644)
             self.docker.run('cp', str(path), f'{container}:/opt/acf/service-settings.json')
+
+    def _copy_service_context(self, container, guard, deployed, current):
+        """Provide dashboard addresses without exposing Docker or host credentials."""
+        network = guard.get('NetworkSettings', {})
+        published = network.get('Ports') or {}
+        advertise_host = current['network'].get('advertise_host', '')
+        docker_host = self.docker_host()
+        bindings = {binding.get('HostIp') or '0.0.0.0'
+                    for entries in published.values() for binding in entries or []}
+        context = {
+            'host_ip': published_host(current['network']['bind'], advertise_host, docker_host),
+            'ip': next((item.get('IPAddress', '') for item in network.get('Networks', {}).values()), ''),
+            'published': published,
+            'published_hosts': {bind: published_host(bind, advertise_host, docker_host) for bind in bindings},
+            # Pending port changes require Apply. Only the display hostname can
+            # change immediately, matching the dashboard's endpoint selection.
+            'settings': {'ports': deployed['ports'], 'network': {'advertise_host': advertise_host}},
+        }
+        with tempfile.TemporaryDirectory(prefix='acf-service-context-') as temporary:
+            path = Path(temporary) / 'service-context.json'
+            path.write_text(json.dumps(context) + '\n')
+            path.chmod(0o644)
+            self.docker.run('cp', str(path), f'{container}:/opt/acf/service-context.json.tmp')
+            self._control_exec(container, '/bin/mv', '-f', '/opt/acf/service-context.json.tmp',
+                               '/opt/acf/service-context.json')
 
     def _sync_runtime_commands(self, container):
         source = Path(__file__).parent / "runtime"
@@ -439,13 +497,39 @@ class Manager:
         self._control_exec(container, "/usr/bin/python3", "/opt/acf/install_commands.py")
         self._control_exec(container, "/usr/bin/python3", "/opt/acf/install_codex_config.py")
         self._control_exec(container, "/usr/bin/python3", "/opt/acf/install_novnc.py")
-        self._control_exec(container, "/usr/bin/python3", "/opt/acf/install_browser_policy.py")
-        self._control_exec(container, "/usr/bin/python3", "/opt/acf/browser.py", "--refresh-proxy")
         if isinstance(previous, dict) and previous.get("state") == "running" and previous.get("hashes") != hashes:
             # Reload changed assets without interrupting browsers or agents.
             # A service the user stopped stays stopped; unchanged syncs keep
             # active file transfers alive.
             self._control_exec(container, "/usr/bin/python3", "/opt/acf/bin/acf-services", "restart", "files")
+
+    def _sync_caido_mode(self, name, container, settings):
+        # First boot can still be preparing displays before its initial snapshot.
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                result = self._control_exec(container, '/usr/bin/python3', '/opt/acf/bin/acf-services',
+                                            'status', '--json', timeout=5)
+                status = json.loads(result.stdout)
+                if not isinstance(status, dict) or not isinstance(status.get('services'), dict):
+                    raise ValueError('Invalid service status')
+                break
+            except (DockerError, ValueError, TypeError):
+                if time.monotonic() >= deadline:
+                    raise DockerError('Cannot inspect Caido routing. Refresh Services and retry Sync.') from None
+                time.sleep(.2)
+        if not isinstance(status, dict) or status.get('caido_proxy_control') is not True:
+            return ['Live Caido switching needs the updated supervisor. Stop and Start this environment once '
+                    'after Sync to load it and apply services.caido.']
+        # The runtime combines explicit default changes with remembered user
+        # choices. Reapplying the host default alone would undo a CLI toggle.
+        enabled = status.get('caido_desired')
+        if type(enabled) is not bool:
+            enabled = settings['services']['caido']
+        self._control_exec(container, '/usr/bin/python3', '/opt/acf/bin/acf-services',
+                           'start' if enabled else 'stop', 'caido', timeout=240)
+        self._save_caido_setting(name, enabled)
+        return []
 
     def _sync(self, name):
         self._require_current_code()
@@ -458,6 +542,7 @@ class Manager:
             raise DockerError(f"Refusing to copy credentials: {name} is outside its expected network guard. Choose Apply settings in the dashboard.")
         networks = (guard_obj or {}).get("NetworkSettings", {}).get("Networks", {})
         ip = next((v.get("IPAddress", "") for v in networks.values()), "")
+        state = self.state(name)
         settings = self.config.project(name)
         oob_key = self._oob_key(settings)
         with tempfile.TemporaryDirectory(prefix="acf-sync-") as temporary:
@@ -478,7 +563,12 @@ class Manager:
             secret_text = json.dumps({key: value for key, value in values.items() if key != "OOB_SSH_KEY"}) + "\n"
             self._control_exec(container, "mkdir", "-p", "/opt/acf", "/run/acf")
             self._sync_runtime_commands(container)
+            # Capture an older supervisor's enabled flags before changing its
+            # defaults. Existing durable choices are never replaced by seeding.
+            self._control_exec(container, '/usr/bin/python3', '/opt/acf/service_state.py', 'seed')
             self._copy_service_settings(container, settings)
+            self._copy_service_context(container, guard_obj, state['settings'] if state else settings, settings)
+            warnings.extend(self._sync_caido_mode(name, container, settings))
             # Resource destination is a snapshot, so deleting a global skill removes its copy.
             self._control_exec(container, "rm", "-rf", "/opt/acf/project")
             self.docker.run("cp", str(staging), f"{container}:/opt/acf/project")
@@ -610,6 +700,9 @@ class Manager:
                     service_states = parsed['services']
                     controls = parsed.get('service_controls')
                     protocol = parsed.get('control_protocol', 0)
+                    data['caido_proxy_control'] = parsed.get('caido_proxy_control') is True
+                    if type(parsed.get('caido_enabled')) is bool:
+                        data['caido_enabled'] = parsed['caido_enabled']
                     listeners = parsed.get('listeners', [])
                     data['services'] = [f"{key}: {value.get('state', 'unknown') if isinstance(value, dict) else value}" for key, value in service_states.items()]
                     data['sessions'] = parsed.get('sessions', []) if isinstance(parsed.get('sessions'), list) else []
@@ -624,6 +717,9 @@ class Manager:
                     if report:
                         controls = services.get('service_controls')
                         protocol = services.get('control_protocol', 0)
+                        data['caido_proxy_control'] = services.get('caido_proxy_control') is True
+                        if type(services.get('caido_enabled')) is bool:
+                            data['caido_enabled'] = services['caido_enabled']
                     services = services.get("services", services)
                     if not isinstance(services, dict):
                         raise ValueError("Invalid service status")
@@ -638,9 +734,16 @@ class Manager:
                 data["services"] = ["status unavailable"]
         data['control_protocol'] = protocol if type(protocol) is int and protocol >= 0 else 0
         data['service_controls'] = service_controls(service_states, controls, data['control_protocol'])
+        if data.get('caido_proxy_control') and type(data.get('caido_enabled')) is bool:
+            for control in data['service_controls']:
+                if control['name'] == 'caido':
+                    control['enabled'] = data['caido_enabled']
         if status == 'running' and data['control_protocol'] < 2:
             data['service_notice'] = ('Browser/Desktop controls need the updated image and service supervisor. '
                                       'Build container images, then Apply settings when you are ready to restart sessions.')
+        elif status == 'running' and not data.get('caido_proxy_control'):
+            data['service_notice'] = ('Live Caido switching needs the updated supervisor. '
+                                      'Sync, then Stop and Start this environment once.')
         # Display-host edits take effect on refresh. Binding changes still need
         # Apply; actual Docker publications remain the source of truth.
         current_network = self.config.project(name)['network']
@@ -728,7 +831,7 @@ class Manager:
                 warnings.append(f"{name}: login saved, but delivery was deferred: {exc} Start or Sync this environment to retry.")
         return warnings
 
-    def _deliver_login(self, name, agent):
+    def _deliver_login(self, name, agent, *, refresh_running=True):
         if agent not in {"codex", "claude"}:
             raise DockerError("Login supports codex or claude.")
         with self.lock(name):
@@ -760,7 +863,15 @@ class Manager:
                 self.docker.run("cp", str(helper), f"{container}:/opt/acf/agent_auth.py")
                 self._control_exec(container, "rm", "-rf", f"/opt/acf/project/auth/{agent}")
                 self.docker.run("cp", str(bundle), f"{container}:/opt/acf/project/auth/{agent}")
-                self._control_exec(container, "/usr/bin/python3", "/opt/acf/agent_auth.py", agent)
+                self._control_exec(container, "/usr/bin/python3", "/opt/acf/agent_auth.py", agent, "--replace")
+                if agent == 'codex':
+                    helper = Path(__file__).parent / 'runtime/codex_auth_sync.py'
+                    self.docker.run('cp', str(helper), f'{container}:/opt/acf/codex_auth_sync.py')
+                    # Refresh the existing daemon's cached login without
+                    # restarting its active conversations or the environment.
+                    for home in ('/root', '/home/agent'):
+                        self._control_exec(container, '/usr/bin/python3', '/opt/acf/codex_auth_sync.py',
+                                           home, *(['--refresh'] if refresh_running else []), timeout=45)
 
     def doctor(self):
         checks = []

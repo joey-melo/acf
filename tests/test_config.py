@@ -43,6 +43,62 @@ class ConfigTests(unittest.TestCase):
         path.write_text("[services]\ndesktop = true\n")
         self.assertIs(self.config().settings["services"]["desktop"], True)
 
+    def test_caido_mode_is_boolean_and_overrides_legacy_integration_switch(self):
+        self.assertIs(self.config().settings['services']['caido'], False)
+        self.assertIs(normalize_settings({})['services']['caido'], False)
+        for value in (True, False):
+            settings = normalize_settings({'services': {'caido': value}, 'integrations': {'enabled': []}})
+            self.assertIs(settings['services']['caido'], value)
+            self.assertEqual(settings['integrations']['enabled'], [])
+        self.assertIs(normalize_settings({'integrations': {'enabled': []}})['services']['caido'], False)
+        for value in (None, 0, 1, 'true', 'false', [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ConfigError, 'services.caido'):
+                normalize_settings({'services': {'caido': value}})
+
+    def test_caido_legacy_local_switch_and_explicit_mode_follow_layer_precedence(self):
+        config = self.config()
+        config.initialize()
+        self.assertIs(config.reload()['services']['caido'], False)
+        local = self.root / 'config.toml'
+        local.write_text('[integrations]\nenabled = []\n')
+        self.assertIs(config.reload()['services']['caido'], False)
+        local.write_text('[integrations]\nenabled = []\n[services]\ncaido = true\n')
+        self.assertIs(config.reload()['services']['caido'], True)
+
+    def test_caido_wizard_setting_is_private_to_project_and_roundtrips(self):
+        config = self.config()
+        config.initialize()
+        self.write_state(config)
+        defaults = config.path.read_bytes()
+        settings = config.project('work')
+        field = next(field for _, fields in STEPS for field in fields if field[:2] == ('services', 'caido'))
+        self.assertEqual(field_value(settings, field), 'no')
+        settings['services']['caido'] = parse_value('yes', field[3])
+        config.save_project_settings('work', settings)
+        self.assertIs(config.project('work')['services']['caido'], True)
+        self.assertIs(tomllib.loads(dump_toml(settings))['services']['caido'], True)
+        self.assertIs(config.project('new')['services']['caido'], False)
+        self.assertEqual(config.path.read_bytes(), defaults)
+
+    def test_new_caido_default_preserves_existing_explicit_and_legacy_choices(self):
+        config = self.config()
+        config.initialize()
+        self.assertIs(tomllib.loads(config.path.read_text())['services']['caido'], False)
+        for enabled in (True, False):
+            for legacy in (True, False):
+                with self.subTest(enabled=enabled, legacy=legacy):
+                    settings = copy.deepcopy(DEFAULTS)
+                    if legacy:
+                        settings.pop('services')
+                        settings['integrations']['enabled'] = ['caido'] if enabled else []
+                    else:
+                        settings['services']['caido'] = enabled
+                    path = self.write_state(config, settings=settings)
+                    before = path.read_bytes()
+                    self.assertIs(config.project('work')['services']['caido'], enabled)
+                    self.assertIs(config.project('new')['services']['caido'], False)
+                    self.assertEqual(path.read_bytes(), before)
+
     def test_old_snapshot_keeps_desktop_stopped_without_rewriting_defaults(self):
         defaults = self.root / "config.toml"
         defaults.write_text("[services]\ndesktop = true\n")
@@ -68,7 +124,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(field_value(settings, field), "no")
         settings["services"]["desktop"] = parse_value("yes", field[3])
         self.assertEqual(field_value(settings, field), "yes")
-        self.assertIn("Start desktop automatically (yes / no): yes", "\n".join(review_lines("work", settings)))
+        self.assertRegex("\n".join(review_lines(settings)), r"Start desktop\s+yes")
         config.save_project_settings("work", settings)
         self.assertIs(config.project("work")["services"]["desktop"], True)
         self.assertIs(config.project("new")["services"]["desktop"], False)

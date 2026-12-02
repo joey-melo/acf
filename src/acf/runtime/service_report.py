@@ -113,8 +113,9 @@ def probe_protocol(listener):
     return 'tcp'
 
 
-def report():
-    status = read_json('/run/acf/status.json', {})
+def report(status=None, *, include_storage=True):
+    if status is None:
+        status = read_json('/run/acf/status.json', {})
     services = status.get('services', {}) if isinstance(status, dict) else {}
     if not isinstance(services, dict):
         services = {}
@@ -149,16 +150,23 @@ def report():
         session_names = sessions.stdout.splitlines() if sessions.returncode == 0 else []
     except (OSError, subprocess.TimeoutExpired):
         session_names = []
-    try:
-        disk = subprocess.run(['du', '-sh', '/workspace', '/root', '/home/agent', '/opt/acf-tools'],
-                              capture_output=True, text=True, timeout=.8).stdout
-        storage = ', '.join(line.replace('\t', ' ') for line in disk.splitlines())
-    except subprocess.TimeoutExpired:
-        storage = 'calculating'
-    result = dict(services=services, listeners=sockets, sessions=session_names, storage=storage)
+    storage = ''
+    if include_storage:
+        try:
+            disk = subprocess.run(['du', '-sh', '/workspace', '/root', '/home/agent', '/opt/acf-tools'],
+                                  capture_output=True, text=True, timeout=.8).stdout
+            storage = ', '.join(line.replace('\t', ' ') for line in disk.splitlines())
+        except subprocess.TimeoutExpired:
+            storage = 'calculating'
+        except OSError:
+            storage = 'unavailable'
+    result = dict(status) if isinstance(status, dict) else {}
+    result.update(services=services, listeners=sockets, sessions=session_names, storage=storage)
     if isinstance(status, dict):
         result['control_protocol'] = status.get('control_protocol')
         result['service_controls'] = status.get('service_controls', [])
+        result['caido_proxy_control'] = status.get('caido_proxy_control') is True
+        result['caido_enabled'] = status.get('caido_enabled')
     return result
 
 

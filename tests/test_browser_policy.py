@@ -4,12 +4,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src/acf/runtime/install_browser_policy.py'
+sys.path.insert(0, str(SOURCE.parent))
 spec = importlib.util.spec_from_file_location('acf_browser_policy_installer', SOURCE)
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
@@ -24,6 +26,10 @@ class BrowserPolicyTests(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.destination = self.root / 'chromium/policies/managed'
         self.config = self.root / 'chromium.d/acf-proxy'
+        self.state = self.root / 'service-state.json'
+        state = patch.object(installer.service_state, 'STATE', self.state)
+        state.start()
+        self.addCleanup(state.stop)
 
     def install(self, destination=None):
         return installer.install(destination or self.destination, self.config)
@@ -109,15 +115,51 @@ class BrowserPolicyTests(unittest.TestCase):
 
     def test_wrapper_preserves_arguments_without_expanding_or_splitting(self):
         self.install()
+        capture = self.root / 'capture.py'
+        capture.write_text('import json,sys; print(json.dumps(sys.argv[1:]))')
+        self.config.write_text(self.config.read_text().replace('/usr/bin/python3 /opt/acf/browser_mode.py',
+                                                               f'{sys.executable} {capture}'))
         original = ['--user-data-dir=/tmp/profile with spaces', 'https://example.test/a?value=$(literal)']
         script = '. "$ACF_TEST_CONFIG"; printf "%s\\n" "$@"'
         result = subprocess.run(['/bin/sh', '-c', script, 'chromium', *original],
                                 env={**os.environ, 'ACF_TEST_CONFIG': str(self.config)},
                                 text=True, capture_output=True, check=True)
-        self.assertEqual(result.stdout.splitlines(), [*original,
-                         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-                         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-                         '--disable-quic'])
+        self.assertEqual(json.loads(result.stdout), ['launch', '/usr/bin/chromium', *original])
+
+    def test_off_overrides_proxy_flags_without_proxy_or_dns_restrictions(self):
+        target = installer.install(self.destination, self.config, enabled=False)
+        self.assertEqual(json.loads(target.read_text()), {'ProxySettings': {'ProxyMode': 'direct'}})
+        installer.install(self.destination, self.config, enabled=True)
+        self.assertEqual(json.loads(target.read_text()), installer.POLICIES)
+
+    def test_active_policy_is_independent_of_pending_settings(self):
+        settings = self.root / 'settings.json'
+        settings.write_text('{"caido":false}')
+        installer.install(self.destination, self.config, enabled=True)
+        with patch.object(installer, 'SETTINGS', settings), patch.object(installer, 'POLICY_DIRECTORY', self.destination):
+            self.assertFalse(installer.desired_mode())
+            self.assertTrue(installer.current_mode())
+        settings.write_text('{"caido":"false"}')
+        with self.assertRaises(ValueError):
+            installer.desired_mode(settings)
+
+    def test_boot_policy_restores_disabled_caido_and_honors_changed_default(self):
+        settings = self.root / 'settings.json'
+        settings.write_text('{"caido":true}')
+        installer.service_state.save({'caido': False}, {'caido': True})
+        with patch.object(installer, 'SETTINGS', settings):
+            self.assertFalse(installer.desired_mode())
+            target = self.install()
+            self.assertEqual(json.loads(target.read_text()), installer.DIRECT_POLICIES)
+            # A later explicit default change wins over a remembered enabled mode.
+            installer.service_state.save({'caido': True}, {'caido': True})
+            settings.write_text('{"caido":false}')
+            self.assertFalse(installer.desired_mode())
+
+    def test_corrupt_remembered_state_does_not_silently_enable_caido(self):
+        self.state.write_text('{')
+        with self.assertRaises(ValueError):
+            self.install()
 
     def test_rejects_wrapper_symlink_without_modifying_its_destination(self):
         foreign = self.root / 'unrelated.sh'

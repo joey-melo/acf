@@ -1,4 +1,4 @@
-"""Seed native CLI login files without replacing a locally refreshed login."""
+"""Install explicit CLI logins and preserve local token refreshes on routine sync."""
 import argparse
 import fcntl
 import hashlib
@@ -94,16 +94,20 @@ def read_manifest(path):
         raise ValueError('Invalid saved authentication seed metadata.') from None
 
 
-def install_auth(home, source=AUTH_SOURCE, provider=None, owner=None):
+def install_auth(home, source=AUTH_SOURCE, provider=None, owner=None, *, replace=False):
     """Install saved logins into one home; owner is an optional (uid, gid).
 
     A source fingerprint records the last global login considered for each file.
     Repeated syncs leave locally refreshed tokens alone. A changed global login
     replaces the previous login even when clocks differ. Existing installations
     without fingerprints retain their original newer-file migration behavior.
+    An explicit provider login uses replace=True to replace its local token even
+    when source timestamps or a previously considered fingerprint are unchanged.
     """
     if provider not in (None, 'codex', 'claude'):
         raise ValueError('Unknown authentication provider.')
+    if replace and provider is None:
+        raise ValueError('Replacing a login requires an explicit authentication provider.')
     source = checked_path(source)
     if not source.exists():
         return
@@ -148,10 +152,10 @@ def install_auth(home, source=AUTH_SOURCE, provider=None, owner=None):
                 raise ValueError('Authentication destination must be a regular file.')
             digest = hashlib.sha256(data).hexdigest()
             last_seed = previous.get(relative)
-            replace = (existing is None or
-                       (last_seed is not None and last_seed != digest) or
-                       (last_seed is None and metadata.st_mtime_ns > existing.st_mtime_ns))
-            if replace:
+            should_replace = (replace or existing is None or
+                              (last_seed is not None and last_seed != digest) or
+                              (last_seed is None and metadata.st_mtime_ns > existing.st_mtime_ns))
+            if should_replace:
                 atomic_write(destination, data, owner, metadata.st_mtime_ns)
             else:
                 destination.chmod(0o600)
@@ -170,13 +174,20 @@ def install_auth(home, source=AUTH_SOURCE, provider=None, owner=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Install saved logins into native CLI homes.')
     parser.add_argument('provider', choices=('codex', 'claude'), nargs='?')
+    parser.add_argument('--replace', action='store_true',
+                        help='Apply an explicit provider login even when a local token is newer.')
     arguments = parser.parse_args(argv)
+    if arguments.replace and arguments.provider is None:
+        parser.error('--replace requires a provider.')
+    options = {'provider': arguments.provider}
+    if arguments.replace:
+        options['replace'] = True
     if os.geteuid() != 0:
-        install_auth(Path.home(), provider=arguments.provider)
+        install_auth(Path.home(), **options)
         return
-    install_auth(Path('/root'), provider=arguments.provider)
+    install_auth(Path('/root'), **options)
     user = pwd.getpwnam('agent')
-    install_auth(Path(user.pw_dir), provider=arguments.provider, owner=(user.pw_uid, user.pw_gid))
+    install_auth(Path(user.pw_dir), owner=(user.pw_uid, user.pw_gid), **options)
 
 
 if __name__ == '__main__':

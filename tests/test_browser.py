@@ -29,23 +29,67 @@ installer = load('install_novnc')
 
 
 class BrowserTopologyTests(unittest.TestCase):
+    def setUp(self):
+        availability = patch.object(supervisor.shutil, 'which', side_effect=lambda command: '/usr/bin/' + command)
+        availability.start()
+        self.addCleanup(availability.stop)
+
     def test_one_display_and_vnc_listener_serve_both_profiles(self):
         services = supervisor.services()
         self.assertEqual(set(services), {'files', 'caido', 'desktop', 'window-manager',
-                                         'vnc', 'novnc', 'browser-primary', 'browser-secondary',
-                                         'desktop-display', 'desktop-session', 'desktop-vnc', 'desktop-http'})
+                                         'novnc', 'browser-primary', 'browser-secondary',
+                                         'desktop-display', 'desktop-session', 'desktop-http'})
         self.assertIn(':1', services['desktop'].command)
         self.assertIn('0.0.0.0:6080', services['novnc'].command)
         self.assertIn('127.0.0.1:5901', services['novnc'].command)
-        self.assertIn('-localhost', services['vnc'].command)
-        self.assertIn('-nopw', services['vnc'].command)
-        self.assertNotIn('-rfbauth', services['vnc'].command)
+        display = services['desktop'].command
+        self.assertEqual(display[0], 'Xtigervnc')
+        self.assertIn('-localhost', display)
+        self.assertEqual(display[display.index('-rfbport') + 1], '5901')
+        self.assertEqual(display[display.index('-SecurityTypes') + 1], 'None')
+        self.assertIn('-AlwaysShared', display)
+        self.assertIn('-AcceptSetDesktopSize', display)
+        self.assertIn('-noreset', display)
         for name in ('primary', 'secondary'):
             self.assertIn(':1', services['browser-' + name].command)
             self.assertIn(name, services['browser-' + name].command)
         arguments = [arg for name, service in services.items() if service.enabled for arg in service.command]
         self.assertNotIn(':2', arguments)
         self.assertFalse(any('6081' in arg or '5902' in arg for arg in arguments))
+
+    def test_old_image_reports_required_rebuild_when_tigervnc_is_missing(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(supervisor, 'LOG', Path(directory)), \
+                patch.object(supervisor.subprocess, 'Popen', side_effect=FileNotFoundError):
+            service = supervisor.services()['desktop']
+            with self.assertRaisesRegex(FileNotFoundError, 'Build container images.*Apply settings'):
+                service.start()
+            self.assertIn('require TigerVNC', (Path(directory) / 'desktop.log').read_text())
+
+    def test_old_image_keeps_working_legacy_displays_and_vnc_endpoints(self):
+        with patch.object(supervisor.shutil, 'which',
+                          side_effect=lambda command: None if command == 'Xtigervnc' else '/usr/bin/' + command):
+            managed = supervisor.services({'desktop': False})
+        for display_name, vnc_name, number, port in (
+                ('desktop', 'vnc', ':1', 5901), ('desktop-display', 'desktop-vnc', ':2', 5902)):
+            self.assertEqual(managed[display_name].command,
+                             ['Xvfb', number, '-screen', '0', '1440x900x24', '-nolisten', 'tcp', '-ac'])
+            self.assertEqual(managed[display_name].state()['endpoints'], [])
+            self.assertIn('x11vnc', managed[vnc_name].command)
+            self.assertIn('-localhost', managed[vnc_name].command)
+            self.assertIn('-nopw', managed[vnc_name].command)
+            self.assertIn(number, managed[vnc_name].command)
+            self.assertEqual(managed[vnc_name].state()['endpoints'],
+                             [{'port': port, 'protocol': 'tcp', 'scope': 'local'}])
+        self.assertTrue(all(managed[name].enabled for name in supervisor.BROWSER_SERVICES))
+        self.assertFalse(any(managed[name].enabled for name in supervisor.DESKTOP_SERVICES))
+
+    def test_incomplete_legacy_backend_does_not_hide_missing_tigervnc(self):
+        for missing in ('Xvfb', 'x11vnc'):
+            with self.subTest(missing=missing), patch.object(supervisor.shutil, 'which',
+                    side_effect=lambda command: None if command in ('Xtigervnc', missing) else '/usr/bin/' + command):
+                managed = supervisor.services({})
+            self.assertEqual(managed['desktop'].command[0], 'Xtigervnc')
+            self.assertNotIn('vnc', managed)
 
     def test_supervisor_starts_and_shuts_down_without_endpoint_credentials(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -62,6 +106,8 @@ class BrowserTopologyTests(unittest.TestCase):
             with patch.dict(supervisor.os.environ, {}, clear=True), \
                     patch.object(supervisor, 'RUN', root / 'run/acf'), \
                     patch.object(supervisor, 'LOG', root / 'var/log/acf'), \
+                    patch.object(supervisor, 'SETTINGS', root / 'opt/acf/service-settings.json'), \
+                    patch.object(supervisor.service_state, 'STATE', root / 'root/.local/share/acf/service-state.json'), \
                     patch.object(supervisor, 'Path', side_effect=sandbox_path), \
                     patch.object(supervisor.os, 'chown'), patch.object(supervisor.os, 'chmod'), \
                     patch.object(supervisor.signal, 'signal', side_effect=stop_on_registration), \
@@ -73,6 +119,10 @@ class BrowserTopologyTests(unittest.TestCase):
                 ['tmux', 'kill-server'],
             ])
             self.assertFalse((root / 'run/acf/vnc.pass').exists())
+            remembered = json.loads((root / 'root/.local/share/acf/service-state.json').read_text())
+            self.assertTrue(remembered['enabled']['files'])
+            self.assertTrue(remembered['enabled']['browser-primary'])
+            self.assertFalse(remembered['enabled']['desktop-http'])
 
     def test_profiles_keep_existing_paths_and_distinct_classes_and_cdp(self):
         for name, port, window_class in (('primary', 9222, 'ACFBrowserPrimary'),
@@ -99,11 +149,27 @@ class BrowserTopologyTests(unittest.TestCase):
         services = supervisor.services()
         endpoint = services['novnc'].state()['endpoints']
         self.assertEqual(endpoint, [{'port': 6080, 'protocol': 'http', 'scope': 'network'}])
+        self.assertEqual(services['desktop'].state()['endpoints'],
+                         [{'port': 5901, 'protocol': 'tcp', 'scope': 'local'}])
         for name in ('primary', 'secondary'):
             self.assertEqual(services['browser-' + name].state()['endpoints'][0]['scope'], 'local')
 
 
 class BrowserFocusTests(unittest.TestCase):
+    def test_off_launch_never_waits_for_caido_and_uses_direct_arguments(self):
+        ready = subprocess.CompletedProcess([], 0, stdout='window id # 0x123', stderr='')
+        with patch.object(browser, 'current_mode', return_value=False), \
+                patch('browser_mode.current_mode', return_value=False), \
+                patch.object(browser, 'ensure_caido_trust') as trust, \
+                patch.object(browser, 'run', return_value=ready), \
+                patch.object(browser.os, 'execvpe', side_effect=SystemExit) as execute:
+            with self.assertRaises(SystemExit):
+                browser.launch('primary')
+        trust.assert_not_called()
+        arguments = execute.call_args.args[1]
+        self.assertIn('--no-proxy-server', arguments)
+        self.assertFalse(any(arg.startswith('--host-resolver-rules') or arg.startswith('--proxy-server') for arg in arguments))
+
     def test_focus_requests_stopped_profile_start_then_switches_and_raises(self):
         calls = []
 
@@ -193,6 +259,11 @@ class BrowserFocusTests(unittest.TestCase):
 
 
 class NoVNCInstallTests(unittest.TestCase):
+    def setUp(self):
+        availability = patch.object(installer.shutil, 'which', return_value='/usr/bin/fixture')
+        availability.start()
+        self.addCleanup(availability.stop)
+
     def test_toolbar_install_preserves_page_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -204,7 +275,33 @@ class NoVNCInstallTests(unittest.TestCase):
             self.assertEqual(page.count('src="acf-profiles.js"'), 1)
             self.assertEqual(page.count('href="acf-profiles.css"'), 1)
             self.assertTrue((root / 'acf-profiles.js').is_file())
+            self.assertEqual(json.loads((root / 'mandatory.json').read_text()), {'resize': 'remote'})
             self.assertIn('url=vnc.html', (root / 'index.html').read_text())
+
+    def test_remote_resize_preserves_other_mandatory_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'vnc.html').write_text('<html><head></head><body></body></html>')
+            (root / 'mandatory.json').write_text('{"resize":"scale","view_only":true}')
+            installer.install(root)
+            installer.install(root)
+            self.assertEqual(json.loads((root / 'mandatory.json').read_text()),
+                             {'resize': 'remote', 'view_only': True})
+
+    def test_legacy_display_scales_until_tigervnc_is_installed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, desktop = Path(directory) / 'browser', Path(directory) / 'desktop'
+            root.mkdir()
+            (root / 'vnc.html').write_text('<html><head></head><body></body></html>')
+            binaries = {'Xvfb', 'x11vnc'}
+            with patch.object(installer.shutil, 'which', side_effect=lambda name: name if name in binaries else None):
+                installer.install(root, desktop)
+                for webroot in (root, desktop):
+                    self.assertEqual(json.loads((webroot / 'mandatory.json').read_text()), {'resize': 'scale'})
+                binaries.add('Xtigervnc')
+                installer.install(root, desktop)
+                for webroot in (root, desktop):
+                    self.assertEqual(json.loads((webroot / 'mandatory.json').read_text()), {'resize': 'remote'})
 
     def test_unexpected_upstream_page_fails_build_instead_of_omitting_toolbar(self):
         with tempfile.TemporaryDirectory() as directory:

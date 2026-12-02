@@ -98,6 +98,6 @@ def edit_config(config, name):
             raise ConfigError(f"Changes were not applied: {exc} Draft saved to {draft}; reopen settings to fix it.") from None
         draft.unlink(missing_ok=True)
         return [f"Saved settings for {name}. config.toml defaults are unchanged.",
-                "Synchronize to refresh instructions and credentials; use Apply settings to change container resources, ports or network."]
+                "Synchronize to apply Caido mode and refresh instructions and credentials; use Apply settings to change container resources, ports or network."]
     finally:
         temporary.unlink(missing_ok=True)

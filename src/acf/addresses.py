@@ -7,6 +7,8 @@ import os
 import socket
 import time
 
+from .runtime.service_endpoints import host_port
+
 
 def _routable_ip(value, family):
     """Allow LAN addresses, but never advertise a wildcard or local-only address."""
@@ -87,12 +89,3 @@ def published_host(bind, advertise_host='', docker_host=None):
         return docker_host
     family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
     return local_host(family)
-
-
-def host_port(host, port):
-    """Format an IP or configured DNS name with a port; IPv6 needs brackets."""
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return f'{host}:{port}'
-    return f'[{address}]:{port}' if address.version == 6 else f'{address}:{port}'

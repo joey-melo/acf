@@ -23,8 +23,12 @@ class ManagerTests(unittest.TestCase):
         self.root.mkdir()
         self.config = Config(root=self.root, home=Path(self.temporary.name) / "state")
         self.docker = Mock()
-        self.docker.run.return_value = Mock(returncode=0, stdout="", stderr="")
+        self.docker.run.return_value = Mock(returncode=0, stdout=json.dumps({"services": {}, "caido_proxy_control": True}), stderr="")
         self.manager = Manager(config=self.config, docker=self.docker)
+        self.agent_image = 'sha256:' + 'a' * 64
+        prepare = patch('acf.manager.latest_agent_image', return_value=self.agent_image)
+        self.prepare_agents = prepare.start()
+        self.addCleanup(prepare.stop)
         self.settings = self.config.project("demo")
         self.state = {"name": "demo", "settings": self.settings, "settings_version": 2}
 
@@ -81,6 +85,15 @@ class ManagerTests(unittest.TestCase):
         self.assertNotEqual(_source_signature(code), original)
         source.unlink()
         self.assertNotEqual(_source_signature(code), original)
+        for name in ('service_endpoints.py', 'service_display.py'):
+            with self.subTest(shared=name):
+                previous = _source_signature(code)
+                shared = code / 'runtime' / name
+                shared.write_text('shared host and runtime helper')
+                self.assertNotEqual(_source_signature(code), previous)
+                previous = _source_signature(code)
+                shared.write_text('updated shared helper')
+                self.assertNotEqual(_source_signature(code), previous)
 
     def test_workload_has_only_named_volumes_and_no_host_privileges(self):
         args = self.manager.container_args("demo", self.settings, self.state)
@@ -139,6 +152,95 @@ class ManagerTests(unittest.TestCase):
                                                input=None, max_output=131072, timeout=120)
         self.assertEqual(self.manager.state_path('demo').read_bytes(), original)
 
+    def test_caido_toggle_persists_only_mode_after_ack_and_preserves_pending_edits(self):
+        self.settings['services']['caido'] = True
+        (self.root / 'config.toml').write_text('[services]\ncaido = true\n')
+        self.manager.save('demo', self.state)
+        proposed = self.config.project('demo')
+        proposed['environment']['cpus'] = 9
+        self.config.save_project_settings('demo', proposed)
+        self.manager.owned = Mock(return_value=self.object())
+        details = {'caido_proxy_control': True, 'control_protocol': 2,
+                   'service_controls': [{'name': 'caido', 'state': 'running'}]}
+        with patch.object(self.manager, 'guard_matches', return_value=True), \
+                patch.object(self.manager, 'details', return_value=details):
+            self.manager.service('demo', 'stop', 'caido')
+        saved = self.manager.state('demo')
+        self.assertIs(saved['settings']['services']['caido'], False)
+        self.assertIs(saved['pending_settings']['services']['caido'], False)
+        self.assertEqual(saved['settings']['environment']['cpus'], 4)
+        self.assertEqual(saved['pending_settings']['environment']['cpus'], 9)
+        self.assertEqual(self.config.reload()['services']['caido'], True)
+        self.assertTrue(any(call.args[-2:] == ('stop', 'caido') for call in self.docker.run.call_args_list))
+        self.assertEqual(next(call.kwargs['timeout'] for call in self.docker.run.call_args_list
+                              if call.args[-2:] == ('stop', 'caido')), 240)
+        self.assertFalse(any(call.args[0] in ('stop', 'start', 'rm') for call in self.docker.run.call_args_list))
+
+    def test_caido_toggle_rejects_legacy_supervisor_and_does_not_persist_failed_transition(self):
+        self.manager.save('demo', self.state)
+        original = self.manager.state_path('demo').read_bytes()
+        self.manager.owned = Mock(return_value=self.object())
+        details = {'control_protocol': 2, 'service_controls': [{'name': 'caido', 'state': 'running'}]}
+        with patch.object(self.manager, 'guard_matches', return_value=True), \
+                patch.object(self.manager, 'details', return_value=details):
+            with self.assertRaisesRegex(DockerError, 'updated supervisor'):
+                self.manager.service('demo', 'stop', 'caido')
+            self.docker.run.assert_not_called()
+            details['caido_proxy_control'] = True
+            self.docker.run.side_effect = DockerError('transition failed')
+            with self.assertRaisesRegex(DockerError, 'transition failed'):
+                self.manager.service('demo', 'stop', 'caido')
+        self.assertEqual(self.manager.state_path('demo').read_bytes(), original)
+
+    def test_sync_applies_saved_mode_live_after_supervisor_becomes_ready(self):
+        self.manager.save('demo', self.state)
+        settings = self.config.project('demo')
+        settings['services']['caido'] = False
+        with patch.object(self.manager, '_control_exec', side_effect=[
+                DockerError('not ready'), Mock(stdout=json.dumps({'services': {}, 'caido_proxy_control': True})), Mock()]) as run, \
+                patch('acf.manager.time.sleep'):
+            self.assertEqual(self.manager._sync_caido_mode('demo', 'container', settings), [])
+        self.assertEqual(run.call_args.args[-2:], ('stop', 'caido'))
+        self.assertEqual(run.call_args.kwargs['timeout'], 240)
+        self.assertIs(self.manager.state('demo')['settings']['services']['caido'], False)
+
+    def test_sync_keeps_legacy_policy_untouched_until_supervisor_upgrade(self):
+        self.manager.save('demo', self.state)
+        with patch.object(self.manager, '_control_exec', return_value=Mock(stdout=json.dumps({'services': {}}))) as run:
+            notices = self.manager._sync_caido_mode('demo', 'container', self.settings)
+        self.assertIn('Stop and Start', notices[0])
+        self.assertEqual(run.call_count, 1)
+
+    def test_sync_uses_remembered_caido_choice_without_reverting_it_to_host_default(self):
+        for default, remembered in ((True, False), (False, True)):
+            with self.subTest(default=default, remembered=remembered):
+                self.manager.save('demo', self.state)
+                proposed = self.config.project('demo')
+                proposed['environment']['cpus'] = 9
+                proposed['services']['caido'] = default
+                self.config.save_project_settings('demo', proposed)
+                status = {'services': {}, 'caido_proxy_control': True, 'caido_desired': remembered}
+                with patch.object(self.manager, '_control_exec', side_effect=[
+                        Mock(stdout=json.dumps(status)), Mock()]) as run:
+                    self.assertEqual(self.manager._sync_caido_mode('demo', 'container', proposed), [])
+                self.assertEqual(run.call_args.args[-2:], ('start' if remembered else 'stop', 'caido'))
+                saved = self.manager.state('demo')
+                self.assertIs(saved['settings']['services']['caido'], remembered)
+                self.assertIs(saved['pending_settings']['services']['caido'], remembered)
+                self.assertEqual(saved['settings']['environment']['cpus'], 4)
+                self.assertEqual(saved['pending_settings']['environment']['cpus'], 9)
+
+    def test_sync_only_accepts_boolean_effective_caido_settings(self):
+        self.settings['services']['caido'] = True
+        for invalid in (None, 'false', 0, {}):
+            with self.subTest(invalid=invalid):
+                self.manager.save('demo', self.state)
+                status = {'services': {}, 'caido_proxy_control': True, 'caido_desired': invalid}
+                with patch.object(self.manager, '_control_exec', side_effect=[
+                        Mock(stdout=json.dumps(status)), Mock()]) as run:
+                    self.manager._sync_caido_mode('demo', 'container', self.settings)
+                self.assertEqual(run.call_args.args[-2:], ('start', 'caido'))
+
     def test_unavailable_services_and_missing_desktop_publication_require_explicit_upgrade(self):
         self.manager.owned = Mock(return_value=self.object())
         for details in ({'service_controls': []},
@@ -149,7 +251,7 @@ class ManagerTests(unittest.TestCase):
                     self.manager.service('demo', 'start', 'desktop')
         self.docker.run.assert_not_called()
 
-    def test_service_defaults_bundle_contains_only_autostart_and_is_not_a_live_toggle(self):
+    def test_service_settings_bundle_contains_only_desktop_and_caido_modes(self):
         self.settings['services']['desktop'] = True
         self.settings['credentials']['OPENAI_API_KEY'] = 'fixture-private-key'
         captured = []
@@ -161,8 +263,57 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(args[2], 'container:/opt/acf/service-settings.json')
         self.docker.run.side_effect = run
         self.manager._copy_service_settings('container', self.settings)
-        self.assertEqual(captured, [{'desktop': True}])
+        self.assertEqual(captured, [{'desktop': True, 'caido': False}])
         self.assertNotIn('fixture-private-key', str(self.docker.run.call_args_list))
+
+    def test_service_context_uses_actual_bindings_and_deployed_ports_without_credentials(self):
+        self.settings['credentials']['OPENAI_API_KEY'] = 'fixture-private-key'
+        self.settings['ports']['extra'] = [{'host': 0, 'container': 3000, 'name': 'web', 'protocol': 'http'}]
+        desired = copy.deepcopy(self.settings)
+        desired['ports']['extra'] = [{'host': 9000, 'container': 9000, 'name': 'pending', 'protocol': 'tcp'}]
+        desired['network']['advertise_host'] = 'public.example'
+        guard = self.object()
+        published = {'8081/tcp': [{'HostIp': '0.0.0.0', 'HostPort': '45000'}],
+                     '3000/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '45001'}],
+                     '5901/tcp': None}
+        guard['NetworkSettings'] = {'Ports': published, 'Networks': {'project': {'IPAddress': '172.31.0.2'}}}
+        self.docker.endpoint.return_value = 'ssh://operator@cloud.example:2222'
+        self.manager._control_exec = Mock()
+        captured = []
+        def run(*args, **kwargs):
+            self.assertEqual(args[0], 'cp')
+            path = Path(args[1])
+            captured.append(json.loads(path.read_text()))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(args[2], 'container:/opt/acf/service-context.json.tmp')
+        self.docker.run.side_effect = run
+        self.manager._copy_service_context('container', guard, self.settings, desired)
+        self.assertEqual(captured, [{
+            'host_ip': 'public.example', 'ip': '172.31.0.2', 'published': published,
+            'published_hosts': {'0.0.0.0': 'public.example', '127.0.0.1': '127.0.0.1'},
+            'settings': {'ports': self.settings['ports'], 'network': {'advertise_host': 'public.example'}},
+        }])
+        self.assertNotIn('fixture-private-key', str(captured))
+        self.assertNotIn('pending', str(captured))
+        self.manager._control_exec.assert_called_once_with(
+            'container', '/bin/mv', '-f', '/opt/acf/service-context.json.tmp', '/opt/acf/service-context.json')
+
+    def test_service_context_matches_dashboard_host_for_remote_and_unknown_daemons(self):
+        self.manager._control_exec = Mock()
+        guard = self.object()
+        guard['NetworkSettings']['Ports'] = {'8081/tcp': [
+            {'HostIp': '0.0.0.0', 'HostPort': '45000'}, {'HostIp': '::', 'HostPort': '45000'}]}
+        for endpoint, host, hosts in (
+                ('ssh://operator@cloud.example:2222', 'cloud.example', {'0.0.0.0': 'cloud.example', '::': 'cloud.example'}),
+                ('tcp://198.51.100.9:2376', '198.51.100.9', {'0.0.0.0': '198.51.100.9', '::': ''}),
+                ('', '', {'0.0.0.0': '', '::': ''})):
+            with self.subTest(endpoint=endpoint):
+                self.docker.endpoint.return_value = endpoint
+                captured = []
+                self.docker.run.side_effect = lambda *args, **kwargs: captured.append(json.loads(Path(args[1]).read_text()))
+                self.manager._copy_service_context('container', guard, self.settings, self.settings)
+                self.assertEqual(captured[0]['host_ip'], host)
+                self.assertEqual(captured[0]['published_hosts'], hosts)
 
     def test_legacy_service_credentials_are_not_forwarded_or_reported(self):
         self.state.update(file_token='obsolete-files-secret', vnc_password='obsolete-vnc-secret')
@@ -246,6 +397,66 @@ class ManagerTests(unittest.TestCase):
                             if args[0] == 'cp' and args[-1] == f'{container}:/opt/acf')
         self.assertLess(created, runtime_copy)
         self.assertLess(runtime_copy, events.index(("start", container)))
+
+    def test_new_container_gets_fresh_agents_without_changing_configured_base_image(self):
+        self.setup_start()
+        self.manager._guard_ready = Mock()
+        self.manager.start('demo')
+        self.prepare_agents.assert_called_once_with(self.docker, self.settings['environment']['image'])
+        container = self.manager.names('demo')[0]
+        created = next(call for call in self.docker.run.call_args_list
+                       if call.args[:3] == ('create', '--name', container))
+        self.assertEqual(created.args[-1], self.agent_image)
+        self.assertEqual(self.manager.state('demo')['settings']['environment']['image'],
+                         self.settings['environment']['image'])
+
+    def test_existing_container_start_keeps_installed_agent_versions(self):
+        self.setup_start()
+        container, guard, _ = self.manager.names('demo')
+        workload, guard_object = self.object(running=False), self.object()
+        workload['HostConfig']['NetworkMode'] = 'container:' + guard
+        self.manager.owned = Mock(side_effect=lambda kind, name: workload if name == container else guard_object)
+        self.manager._guard_ready = Mock()
+        self.manager.start('demo')
+        self.prepare_agents.assert_not_called()
+        self.assertFalse(any(call.args[:3] == ('create', '--name', container)
+                             for call in self.docker.run.call_args_list))
+
+    def test_start_of_running_container_seeds_choices_before_replacing_defaults(self):
+        self.setup_start()
+        container, guard, _ = self.manager.names('demo')
+        workload, guard_object = self.object(), self.object()
+        workload['HostConfig']['NetworkMode'] = 'container:' + guard
+        self.manager.owned = Mock(side_effect=lambda kind, name: workload if name == container else guard_object)
+        self.manager._guard_ready = Mock()
+        self.manager.start('demo')
+        calls = self.docker.run.call_args_list
+        runtime = next(i for i, call in enumerate(calls)
+                       if call.args[0] == 'cp' and call.args[-1] == f'{container}:/opt/acf')
+        seed = next(i for i, call in enumerate(calls) if call.args[-2:] == ('/opt/acf/service_state.py', 'seed'))
+        defaults = next(i for i, call in enumerate(calls)
+                        if call.args[-1] == f'{container}:/opt/acf/service-settings.json')
+        self.assertLess(runtime, seed)
+        self.assertLess(seed, defaults)
+
+    def test_failed_agent_refresh_does_not_create_a_workload_or_network(self):
+        self.setup_start()
+        self.prepare_agents.side_effect = DockerError('agent installation failed')
+        with self.assertRaisesRegex(DockerError, 'agent installation failed'):
+            self.manager.start('demo')
+        self.manager._network.assert_not_called()
+        self.docker.run.assert_not_called()
+        self.manager._sync.assert_not_called()
+
+    def test_prepared_image_is_reused_during_apply_start(self):
+        self.setup_start()
+        self.manager._guard_ready = Mock()
+        self.manager._start('demo', prepared_image=self.agent_image)
+        self.prepare_agents.assert_not_called()
+        container = self.manager.names('demo')[0]
+        created = next(call for call in self.docker.run.call_args_list
+                       if call.args[:3] == ('create', '--name', container))
+        self.assertEqual(created.args[-1], self.agent_image)
 
     def test_failed_guard_never_starts_workload(self):
         self.setup_start()
@@ -371,12 +582,30 @@ class ManagerTests(unittest.TestCase):
         proposed['environment']['cpus'] = 2
         self.config.save_project_settings('demo', proposed)
         self.manager.ensure_images = Mock()
-        self.manager._remove = Mock()
+        events = []
+        self.prepare_agents.side_effect = lambda *args: events.append('prepare') or self.agent_image
+        self.manager._remove = Mock(side_effect=lambda *args: events.append('remove'))
         self.manager._start = Mock(return_value=[])
         self.manager.apply('demo')
         self.assertNotIn('pending_settings', self.manager.state('demo'))
         self.assertEqual(self.manager.state('demo')['settings']['environment']['cpus'], 2)
         self.assertEqual(self.config.path.read_bytes(), before)
+        self.assertEqual(events, ['prepare', 'remove'])
+        self.manager._start.assert_called_once_with('demo', prepared_image=self.agent_image)
+
+    def test_failed_agent_refresh_preserves_existing_container_and_state_on_apply(self):
+        self.config.initialize()
+        self.manager.save('demo', self.state)
+        original = self.manager.state_path('demo').read_bytes()
+        self.manager.ensure_images = Mock()
+        self.manager._remove = Mock()
+        self.manager._start = Mock()
+        self.prepare_agents.side_effect = DockerError('npm registry unavailable')
+        with self.assertRaisesRegex(DockerError, 'npm registry unavailable'):
+            self.manager.apply('demo')
+        self.manager._remove.assert_not_called()
+        self.manager._start.assert_not_called()
+        self.assertEqual(self.manager.state_path('demo').read_bytes(), original)
 
     def test_sync_delivers_only_allowed_json_credentials_and_explicit_key_via_stdin(self):
         self.config.initialize()
@@ -391,6 +620,7 @@ class ManagerTests(unittest.TestCase):
         workload['HostConfig']['NetworkMode'] = 'container:' + guard
         self.manager.owned = Mock(side_effect=lambda kind, name: workload if name == container else guard_object)
         self.assertEqual(self.manager.sync('demo'), [])
+        self.prepare_agents.assert_not_called()
         calls = self.docker.run.call_args_list
         json_write = next(call for call in calls if 'cat > /run/acf/secrets.json' in str(call.args))
         self.assertEqual(json.loads(json_write.kwargs['input']), {'OPENAI_API_KEY': 'literal-$HOME-`command`'})
@@ -426,13 +656,13 @@ class ManagerTests(unittest.TestCase):
             if args[0] == 'cp' and args[-1] == f'{container}:/opt/acf':
                 bundle = Path(args[1])
                 bundles.append({str(path.relative_to(bundle)) for path in bundle.rglob('*') if path.is_file()})
-            return Mock(returncode=0, stdout='', stderr='')
+            return Mock(returncode=0, stdout=json.dumps({'services': {}, 'caido_proxy_control': True}), stderr='')
         self.docker.run.side_effect = result
         self.manager.sync('demo')
         self.assertEqual(bundles, [{'bin/acf-agent', 'bin/acf-gmail', 'bin/glm', 'bin/openrouter',
-                                   'bin/acf-boot', 'bin/acf-browser', 'browser.py', 'browser_trust.py',
+                                   'bin/acf-boot', 'bin/acf-browser', 'browser.py', 'browser_trust.py', 'browser_mode.py',
                                    'install_browser_policy.py', 'install_codex_config.py',
-                                   'common.py', 'agent_auth.py', 'install_commands.py', 'install_user_commands.py',
+                                   'common.py', 'agent_auth.py', 'codex_auth_sync.py', 'install_commands.py', 'install_user_commands.py',
                                    *FILE_EXPLORER_ASSETS, *SERVICE_RUNTIME_ASSETS}])
         calls = self.docker.run.call_args_list
         install = next(i for i, call in enumerate(calls) if call.args[-1] == '/opt/acf/install_commands.py')
@@ -442,11 +672,19 @@ class ManagerTests(unittest.TestCase):
                             if call.args[-1] == '/opt/acf/install_codex_config.py')
         self.assertLess(install, codex_config)
         self.assertLess(codex_config, transfer)
-        policy_install = next(i for i, call in enumerate(calls)
-                              if call.args[-1] == '/opt/acf/install_browser_policy.py')
-        proxy_refresh = next(i for i, call in enumerate(calls) if call.args[-1] == '--refresh-proxy')
-        self.assertLess(install, policy_install)
-        self.assertLess(policy_install, proxy_refresh)
+        mode_switch = next(i for i, call in enumerate(calls) if call.args[-2:] == ('stop', 'caido'))
+        settings_copy = next(i for i, call in enumerate(calls) if call.args[-1] == f'{container}:/opt/acf/service-settings.json')
+        seed = next(i for i, call in enumerate(calls) if call.args[-2:] == ('/opt/acf/service_state.py', 'seed'))
+        context_copy = next(i for i, call in enumerate(calls) if call.args[-1] == f'{container}:/opt/acf/service-context.json.tmp')
+        context_install = next(i for i, call in enumerate(calls) if call.args[-1] == '/opt/acf/service-context.json')
+        self.assertLess(install, settings_copy)
+        self.assertLess(install, seed)
+        self.assertLess(seed, settings_copy)
+        self.assertLess(settings_copy, mode_switch)
+        self.assertLess(install, context_copy)
+        self.assertLess(context_copy, context_install)
+        self.assertLess(context_install, mode_switch)
+        self.assertFalse(any(call.args[-1] in ('/opt/acf/install_browser_policy.py', '--refresh-proxy') for call in calls))
         custom_install = next(i for i, call in enumerate(calls)
                               if call.args[-1] == '/opt/acf/install_user_commands.py')
         resources_copy = next(i for i, call in enumerate(calls)
@@ -506,12 +744,17 @@ class ManagerTests(unittest.TestCase):
                 path = Path(args[1])
                 bundles.append([p.name for p in path.iterdir()])
                 self.assertEqual((path / 'auth.json').stat().st_mode & 0o777, 0o600)
-            return Mock(returncode=0, stdout='', stderr='')
+            return Mock(returncode=0, stdout=json.dumps({'services': {}, 'caido_proxy_control': True}), stderr='')
         self.docker.run.side_effect = run
         self.assertEqual(self.manager._sync_saved_login('codex'), [])
         self.assertEqual(bundles, [['auth.json']])
-        self.assertTrue(any(call.args[-2:] == ('/opt/acf/agent_auth.py', 'codex')
+        self.assertTrue(any(call.args[-3:] == ('/opt/acf/agent_auth.py', 'codex', '--replace')
                             for call in self.docker.run.call_args_list))
+        refreshes = [call for call in self.docker.run.call_args_list
+                     if '/opt/acf/codex_auth_sync.py' in call.args]
+        self.assertEqual([call.args[-2:] for call in refreshes],
+                         [('/root', '--refresh'), ('/home/agent', '--refresh')])
+        self.assertFalse(any('account/logout' in str(call.args) for call in self.docker.run.call_args_list))
         self.assertFalse(any('restart' in call.args or 'claude' in str(call.args)
                              for call in self.docker.run.call_args_list))
         self.assertNotIn('codex-login', str(self.docker.run.call_args_list))
@@ -552,7 +795,7 @@ class ManagerTests(unittest.TestCase):
         def run(*args, **kwargs):
             if args[0] == 'cp':
                 Path(args[-1]).write_text('{"fixture": "saved-login"}')
-            return Mock(returncode=0, stdout='', stderr='')
+            return Mock(returncode=0, stdout=json.dumps({'services': {}, 'caido_proxy_control': True}), stderr='')
         self.docker.run.side_effect = run
         self.manager.login('codex')
         auth = self.config.home / 'auth/codex/auth.json'
@@ -569,6 +812,20 @@ class ManagerTests(unittest.TestCase):
         details = self.manager.details("demo")
         self.assertEqual(details["name"], "demo")
         self.assertIn("4K", details["storage"])
+
+    def test_details_preserves_caido_mode_even_when_service_is_failed(self):
+        self.manager.save('demo', self.state)
+        self.manager.owned = Mock(return_value=self.object())
+        self.docker.run.return_value = Mock(stdout=json.dumps({
+            'services': {'caido': {'state': 'failed'}}, 'control_protocol': 2,
+            'service_controls': [{'name': 'caido', 'state': 'failed'}],
+            'caido_proxy_control': True, 'caido_enabled': True,
+        }))
+        details = self.manager.details('demo')
+        self.assertIs(details['caido_enabled'], True)
+        self.assertEqual(details['service_controls'], [
+            {'name': 'caido', 'label': 'Caido', 'state': 'failed', 'enabled': True}])
+        self.assertNotIn('service_notice', details)
 
     def test_service_addresses_use_remote_docker_host_and_live_public_host_override(self):
         self.manager.save("demo", self.state)
