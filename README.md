@@ -28,20 +28,41 @@ VMs. The runtime image supports Linux AMD64 and ARM64. Host tmux, Node.js, and p
 packages are not required. Run ACF directly on a remote host over SSH when useful;
 ACF does not provision cloud machines.
 
+To make `acf` available from any directory, run this once from the checkout:
+
+```sh
+./install.sh
+```
+
+Open a new terminal, or run the `export PATH=...` command printed by the installer.
+You can then use `acf` and `acf login codex` without the `./` prefix. The installer
+links `~/.local/bin/acf` to this checkout and adds that directory to your bash or
+zsh startup files. It needs no `sudo` or pip packages and is safe to run again.
+Keep the checkout in place so updates remain available through the command.
+Use `./install.sh --bin-dir /your/bin --no-modify-path` to choose another command
+directory and manage PATH yourself. An existing unrelated `acf` command at the
+destination is left untouched and reported as a conflict.
+
 1. Run `./acf login codex` or `./acf login claude` and complete the login flow.
    Login is optional when you supply the corresponding API key.
 2. Run `./acf`. Configuration and state directories initialize automatically.
-3. Press `n` and name your project, for example `research`. Review the setup
-   wizard, or press `s` to skip it and create the container with your defaults.
+3. Press `n` and name your project, for example `research`. Press `c` to
+   **Continue** with your defaults, or open any setup menu to customize the
+   container first.
 4. Select the project and press `x` for Codex or `c` for Claude Code. Use `o` for
    OpenRouter or `g` for GLM after configuring their API keys.
 5. Press Enter to attach a plain terminal, `v` for all service addresses, or `a`
    for browser/file URLs.
 
 Missing runtime and guard images build automatically. The first build downloads
-system packages, browsers, and pinned agent CLIs and can take several minutes.
-The dashboard's actions menu (`m`) can also build images ahead of time. Caido
-downloads on its first service start.
+system packages, browsers, and agent CLIs and can take several minutes.
+Before each new environment is created, ACF installs the latest stable Codex and
+Claude Code releases into a fresh image layer, even when the base image is cached.
+Apply settings does this before replacing the existing container. The Docker
+builder needs access to the npm registry; the resulting box still uses its
+configured network policy, including offline mode. Restart and Sync keep the
+installed CLI versions. The dashboard's actions menu (`m`) can also build base
+images ahead of time. Caido downloads on its first service start.
 
 Detach from tmux with **Ctrl-b, then d** to return to the dashboard. Closing the
 terminal or SSH connection leaves processes running. Stopping or restarting the
@@ -66,13 +87,19 @@ have no address displayed. HTTP and HTTPS services show complete URLs; other TCP
 services show `IP:port`. A single **Browser** link opens noVNC, where you can switch
 profiles. Internal browser processes and their CDP/VNC endpoints are hidden.
 Press `?` for keyboard help.
+Inside the sandbox, run `acf-services` (or `acf-services status`) to print the same
+Sandbox IP and service rows, including published URLs and custom listeners.
+`acf-services --json` includes raw process status, logs, tmux sessions, and endpoints.
+For an existing sandbox, reopen `./acf` and press `u` to Sync the command and its
+host address metadata. Service states are read live; Sync again after changing
+the advertised host address. No image rebuild or sandbox restart is required.
 The selected environment's shortcut row shows `s stop` when running or `s start`
 when stopped, plus `d delete`. These work directly from the main dashboard.
 
 | Key | Action |
 | --- | --- |
 | Up/down or `k`/`j` | Select project |
-| `n` | Open the new-container setup wizard |
+| `n` | Open the new-container setup menu |
 | Enter | Attach persistent terminal |
 | `x`, `c`, `o`, `g` | Codex, Claude, OpenRouter, GLM session |
 | `s` | Start or stop selected project |
@@ -143,13 +170,34 @@ defaults merge in this order, with later values taking precedence:
 2. `ACF_HOME/config.toml`.
 3. `config.toml` in this checkout.
 
-Press `n` and enter a name to open the setup wizard. It starts with those defaults
-and walks through resources, network, service ports, OOB access, and API
-credentials before a final review. Enter keeps the defaults and advances; `s`
-skips the wizard and creates the container using `config.toml` defaults. Escape
-cancels. Credential values are masked while entering and reviewing them.
+Press `n` and enter a name to open the BIOS-style setup menu, initialized with
+those defaults. Main lists Resources, Network, Services, OOB, and API credentials,
+followed by Review settings, Continue, and Cancel. Open sections in any order;
+Review is optional. Choose **Continue** or press `c` to create the container with
+the displayed settings. With no edits, it uses your loaded defaults. After
+customization, returning to Main selects Continue so Enter keeps your edits.
+
+| Setup key | Action |
+| --- | --- |
+| Up/down | Select a field or action; scroll Review |
+| Enter | Open a menu, toggle yes/no, cycle network modes, or edit a value in place |
+| Left/right or Tab / Shift+Tab | Switch menus |
+| `1`–`5` | Jump to a settings section |
+| `r` | Review current settings |
+| F10 or `c` | Continue with current settings when no field is being edited |
+| Escape | Cancel a field edit; return to Main from a section; cancel setup on Main |
+
+Numbers and text are edited beside their labels. Press Enter, type a replacement,
+then press Enter again to save it. Left/right, Home/End, Backspace, and Delete let
+you adjust the text; Ctrl+U clears it. Escape restores the previous value. Invalid
+values stay in the editor so you can correct them. Menu shortcuts stay inactive
+while editing, so letters and numbers are entered as text.
+
+Credentials are optional; provider logins remain available. Credential values
+are masked while entering and reviewing them. While editing a credential, an
+empty Enter keeps the saved key, and `-` followed by Enter clears it.
 Each container saves its own copy of the resulting settings, including its
-credentials. Wizard choices never rewrite either defaults file. Later changes to
+credentials. Setup choices never rewrite either defaults file. Later changes to
 `config.toml` apply to future containers only.
 
 For an existing container, use **Edit container settings and API credentials**
@@ -191,6 +239,8 @@ extra = [
 [services]
 # Optional full desktop: start manually from Services unless enabled here.
 desktop = false
+# Proxy browser traffic through Caido; false uses direct connections.
+caido = false
 ```
 
 Service ports inside the container are fixed. `extra` publishes additional TCP
@@ -221,9 +271,10 @@ Browser profiles share one noVNC endpoint using `ports.novnc`. The optional full
 desktop has its own HTTP endpoint using `ports.desktop`.
 
 `services.desktop` controls whether the full desktop starts with the environment.
-It defaults to `false`; the setup wizard offers the same choice. Setting the
+It defaults to `false`; the Services setup menu offers the same choice. Setting the
 Desktop host port does not start the service. Later container settings edits are
-independent of `config.toml`; Sync saves the autostart choice for the next start.
+independent of `config.toml`; Sync saves a changed autostart choice for the next
+start. Otherwise, each service resumes its last enabled or disabled setting.
 
 Synchronizing copies current instructions, skills, custom tools from `bin/`,
 login seeds, and the selected container's saved credentials. Changes to container
@@ -425,7 +476,7 @@ the key's contents or guarantee that a key has been configured.
 
 ## Credentials and providers
 
-Put API keys in the `[credentials]` table of `config.toml`; the setup wizard and
+Put API keys in the `[credentials]` table of `config.toml`; the setup menu and
 container settings editor can override them for one container. Values are
 literal TOML strings: ACF does not evaluate shell commands, expand variables in
 keys, or discover credentials from the host environment. Keep manually created
@@ -472,7 +523,10 @@ only needs Codex, set `integrations.enabled = ["codex"]`. Host agent login files
 are never imported implicitly. `./acf login codex` and `./acf login claude`
 authenticate in temporary containers and save selected credential files under
 `ACF_HOME/auth` with private permissions. A successful login also delivers that
-provider's credentials to running environments where it is enabled. Stopped
+provider's credentials to running environments where it is enabled, explicitly
+replacing stale local login files. Codex login delivery also refreshes the login
+cached by an existing Codex background server through its local control socket,
+without restarting that server, its conversations, or the sandbox. Stopped
 environments receive them on their next start. If an environment cannot be
 updated, login prints a warning so you can retry with dashboard Sync.
 
@@ -483,8 +537,9 @@ login. This follows [Codex's file-based authentication](https://learn.chatgpt.co
 An unchanged login seed preserves credentials refreshed inside the container;
 a new global login replaces the previously installed seed. Local refreshes are
 not exported to the global account. Repeat the login entrypoint when global
-authentication needs renewal. Close and reopen an agent already displaying its
-login screen after the credentials arrive.
+authentication needs renewal. Older standalone agents without a background
+server may need their CLI session reopened after the credentials arrive; the
+sandbox and its other work can keep running.
 
 API keys are copied into the root-owned, mode-`0600` JSON file
 `/run/acf/secrets.json` on the container's temporary filesystem. Agent launchers
@@ -539,18 +594,31 @@ network IP; custom DNS is optional.
 
 Press `v`, or choose **Start/stop services and endpoints** in the actions menu,
 to manage Browser, Desktop, Files, and Caido. Select with Up/Down, then press
-Enter or `s` to toggle; `+` starts and `-` stops. Service actions affect the
-selected running environment and do not change `config.toml` or its saved
-autostart setting. Custom discovered endpoints remain visible for access, but
+Enter or `s` to toggle; `+` starts and `-` stops. For **Caido**, these controls
+turn browser proxying on or off and save the choice for that environment.
+Browser, Desktop, Files, and Caido remember their last enabled or disabled
+setting, whether changed here or with `acf-services start|stop|restart` inside
+the sandbox. Choices are saved immediately and survive container restarts,
+machine reboots, and recreation with the existing volumes. A crashed service
+remains enabled for retries; stopping the environment does not disable its
+services. These controls do not change `config.toml` defaults. Changing a
+service's configured startup default overrides its remembered choice; unchanged
+defaults and routine Sync preserve it.
+For existing environments, reopen `./acf` and Sync (`u`) before shutdown to
+install this behavior and capture the current service choices. No image rebuild
+is needed.
+Custom discovered endpoints remain visible for access, but
 ACF only controls services managed by its supervisor.
 
 The full desktop provides XFCE with a taskbar, file manager, and terminal on
 its own display. Start **Desktop**, then open its full HTTP URL from the dashboard.
 Browser profiles and Desktop start and stop independently. The desktop browser
-also uses the mandatory Caido proxy. Stopping a service closes that service's
-processes; stopping Caido makes proxied browsing unavailable until it starts again.
-Runtime service choices last until the environment stops; startup restores the
-saved defaults.
+follows the same Caido mode as the browser profiles. Turning Caido off switches
+browsers to direct connections and stops Caido. Turning it on switches browsers
+to the local proxy. Browser processes briefly restart during a mode change,
+keeping their profiles and requesting restoration of their tabs. Agent sessions
+and the desktop stay running; intentionally stopped browser profiles stay stopped.
+These service and profile choices are restored when the environment starts again.
 
 The file explorer uses Rookgaard's interface: a folder tree,
 breadcrumbs, file details, text previews, rendered/raw Markdown, copy contents,
@@ -568,7 +636,8 @@ Previews remain read-only. Use the container terminal to edit existing files,
 or the dashboard's import/export actions for other transfers.
 
 Sync updates the file explorer in existing containers and restarts its service
-only when the files changed. Browsers and agent sessions continue running.
+only when the files changed. It also applies a changed Caido mode; browsers
+restart when the routing mode changes, while agent sessions continue running.
 
 Open the single noVNC URL and use the **Primary** and **Secondary** toolbar
 buttons, or **Ctrl+Alt+1** / **Ctrl+Alt+2**, to switch browser profiles on the
@@ -588,14 +657,29 @@ sessions and discards its writable OS layer while preserving named volumes,
 including the existing `chromium-primary` and `chromium-secondary` profile data
 under `/root/.config/acf/`. Profile cookies and sign-ins stay in those directories.
 
-Both browser profiles and manual Chromium launches always use Caido at
-`http://127.0.0.1:8080`, including localhost, HTTP, HTTPS and WebSocket requests.
-There is no direct fallback if Caido is unavailable. QUIC, direct WebRTC UDP and
-direct browser DNS are disabled. Managed launches trust the container's Caido CA
-automatically without disabling certificate checks. Complete
+Caido is off by default in new environments, so browser connections start in
+direct mode. Existing environments keep their saved choices.
+Set `[services] caido = true` or `false` in `config.toml` for new environments,
+or set **Proxy all browser traffic through Caido** in the Services setup menu. For an existing environment,
+toggle **Caido** in Services (`v`), or edit its container settings (`m`, then `e`)
+and Sync (`u`). The mode can change while the environment is running and persists
+across restarts. Older running supervisors need one environment Stop/Start after
+Sync before they can perform live mode changes.
+
+When Caido is on, both browser profiles, the desktop browser, and manual Chromium
+launches use `http://127.0.0.1:8080`, including localhost, HTTP, HTTPS and WebSocket
+requests. There is no direct fallback if Caido fails or is unavailable. QUIC,
+direct WebRTC UDP and direct browser DNS are disabled. Managed launches trust the
+container's Caido CA automatically without disabling certificate checks. Complete
 Caido sign-in and project selection; ACF does not authenticate your Caido account.
-Supply `CAIDO_PAT` for
-the bundled Caido API skill.
+When Caido is off, browser connections go directly to their destinations without
+a proxy or a dependency on Caido's certificate. The environment's network policy
+still applies in both modes.
+
+`services.caido` controls routing independently of `integrations.enabled`, which
+controls Caido skill dependencies and delivery of `CAIDO_PAT`. For older settings
+without `services.caido`, membership of `caido` in `integrations.enabled` supplies
+the initial mode.
 
 Ghidra and Interactsh install on demand with verified upstream archives and
 persistent tool storage. Press Enter in the dashboard, then run these commands
@@ -607,6 +691,7 @@ acf-install ghidra
 ghidra
 acf-install interactsh
 interactsh-client -h
+acf-services
 acf-services --json
 acf-services restart browser-primary
 tail -n 100 /var/log/acf/caido.log

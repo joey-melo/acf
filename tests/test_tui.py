@@ -12,13 +12,14 @@ from unittest.mock import Mock, patch
 from acf.config import DEFAULTS
 from acf.tui import (ACTIONS, HELP, Dashboard, Model, access_lines, clean, run,
                      service_entries, service_lines, summary_lines)
-from acf.wizard import review_lines
+from acf.wizard import SetupMenu, review_lines
 
 
 class Screen:
     def __init__(self, height=24, width=100):
         self.height, self.width = height, width
         self.writes = []
+        self.cursor_moves = []
 
     def getmaxyx(self):
         return self.height, self.width
@@ -35,7 +36,9 @@ class Screen:
         pass
 
     def move(self, y, x):
-        pass
+        if not (0 <= y < self.height and 0 <= x < self.width):
+            raise AssertionError("Out-of-bounds cursor")
+        self.cursor_moves.append((y, x))
 
 
 def wait_until(predicate):
@@ -245,6 +248,13 @@ class DashboardTests(unittest.TestCase):
         dashboard.model.loaded = True
         return dashboard, manager
 
+    def prepare_setup(self, dashboard, answers, keys):
+        dashboard.prompt = Mock(side_effect=answers)
+        dashboard.screen.get_wch = Mock(side_effect=keys)
+        frames = []
+        dashboard.screen.refresh = lambda: frames.append(list(dashboard.screen.writes))
+        return frames
+
     def open_services(self, **kwargs):
         dashboard, manager = self.make_dashboard(**kwargs)
         project = {"name": "a", "status": "running", "service_controls": [
@@ -291,6 +301,27 @@ class DashboardTests(unittest.TestCase):
         dashboard.handle("\n")
         wait_until(lambda: not dashboard.model.snapshot()["busy"])
         self.assertEqual(manager.service.call_args.args, ("a", "start", "caido"))
+
+    def test_caido_mode_can_be_turned_off_when_service_failed_or_starting(self):
+        for state in ('failed', 'starting'):
+            with self.subTest(state=state):
+                dashboard, manager = self.open_services()
+                control = dashboard.model.service_panel['service_controls'][0]
+                control.update(state=state, enabled=True)
+                dashboard.draw()
+                self.assertIn('Caido browser proxy  on', str(dashboard.screen.writes))
+                dashboard.handle('s')
+                wait_until(lambda: not dashboard.model.snapshot()['busy'])
+                manager.service.assert_called_once_with('a', 'stop', 'caido')
+
+    def test_caido_off_mode_is_visible_and_turns_on(self):
+        dashboard, manager = self.open_services()
+        dashboard.model.service_panel['service_controls'][0].update(state='stopped', enabled=False)
+        dashboard.draw()
+        self.assertIn('off (direct browser connections)', str(dashboard.screen.writes))
+        dashboard.handle('s')
+        wait_until(lambda: not dashboard.model.snapshot()['busy'])
+        manager.service.assert_called_once_with('a', 'start', 'caido')
 
     def test_services_controls_require_running_environment_and_known_ready_state(self):
         for status, service_state, busy in (("stopped", "stopped", ""),
@@ -521,77 +552,345 @@ class DashboardTests(unittest.TestCase):
         self.assertFalse({"global-config", "checkout-config", "project-secrets", "global-secrets", "checkout-secrets"} & offered)
         self.assertNotIn(".env", HELP + " ".join(item[1] for item in ACTIONS))
 
-    def test_create_defaults_can_skip_wizard_and_snapshot_configuration(self):
-        dashboard, manager = self.make_dashboard()
-        defaults = manager.config.reload.return_value
-        defaults["environment"]["cpus"] = 7
-        dashboard.prompt = Mock(side_effect=["demo", "s"])
-        dashboard.handle("n")
-        wait_until(lambda: not dashboard.model.snapshot()["busy"])
-        manager.create.assert_called_once_with("demo", settings=defaults)
-        saved = manager.create.call_args.kwargs["settings"]
-        self.assertIsNot(saved, defaults)
-        saved["environment"]["cpus"] = 3
-        self.assertEqual(defaults["environment"]["cpus"], 7)
-        self.assertIsNone(dashboard.model.snapshot()["panel"])
+    def test_continue_without_edits_snapshots_loaded_defaults(self):
+        for keys in (["c"], [curses.KEY_F10], [curses.KEY_DOWN] * 6 + ["\n"]):
+            with self.subTest(keys=keys):
+                dashboard, manager = self.make_dashboard()
+                defaults = manager.config.reload.return_value
+                defaults["environment"]["cpus"] = 7
+                frames = self.prepare_setup(dashboard, ["demo"], keys)
+                dashboard.handle("n")
+                wait_until(lambda: not dashboard.model.snapshot()["busy"])
+                manager.create.assert_called_once_with("demo", settings=defaults)
+                saved = manager.create.call_args.kwargs["settings"]
+                self.assertIsNot(saved, defaults)
+                saved["environment"]["cpus"] = 3
+                self.assertEqual(defaults["environment"]["cpus"], 7)
+                self.assertEqual(dashboard.prompt.call_count, 1)
+                self.assertTrue(any("Resources" in row[2] and row[3] & curses.A_REVERSE
+                                    for row in frames[0]))
+                self.assertNotIn("Use defaults and create", " ".join(row[2] for row in frames[0]))
+                self.assertNotIn("Create with current settings", " ".join(row[2] for row in frames[0]))
+                self.assertIsNone(dashboard.setup_menu)
+                self.assertIsNone(dashboard.model.snapshot()["panel"])
 
     def test_wizard_keeps_custom_values_after_validation_error_and_back(self):
         dashboard, manager = self.make_dashboard()
         defaults = copy.deepcopy(manager.config.reload.return_value)
-        # Change CPUs; retry invalid value; go forward/back; review then create.
-        dashboard.prompt = Mock(side_effect=["demo", "1", "nope", "2.5", "", "b", "", "", "", "", "", ""])
+        # Visit sections out of order, retry an invalid CPU value, then revisit it.
+        frames = self.prepare_setup(dashboard, ["demo"],
+                                    ["2", "\n", "1", "\n", "0", "\n", "\x15", *"2.5", "\n",
+                                     "3", "1", "\n", "\x1b", "r", "\x1b", "c"])
         dashboard.action("create", None)
         wait_until(lambda: not dashboard.model.snapshot()["busy"])
-        self.assertEqual(manager.create.call_args.kwargs["settings"]["environment"]["cpus"], 2.5)
+        settings = manager.create.call_args.kwargs["settings"]
+        self.assertEqual(settings["environment"]["cpus"], 2.5)
+        self.assertEqual(settings["network"]["mode"], "offline")
         self.assertEqual(manager.config.reload.return_value, defaults)
-        self.assertTrue(any(call.args[:2] == ("CPUs:", "nope") for call in dashboard.prompt.call_args_list))
+        self.assertEqual(dashboard.prompt.call_count, 1)
+        self.assertTrue(any("Invalid" in row[2] for frame in frames for row in frame))
 
-    def test_skip_after_customizing_restores_config_defaults(self):
+    def test_wizard_arrows_and_tabs_open_sections_and_continue_saves_edits(self):
         dashboard, manager = self.make_dashboard()
-        dashboard.prompt = Mock(side_effect=["demo", "1", "2", "s"])
+        self.prepare_setup(dashboard, ["demo"],
+                           [curses.KEY_RIGHT, "\t", curses.KEY_LEFT, "\n", "6", "\n", "0", "\n"])
+        dashboard.action("create", None)
+        wait_until(lambda: not dashboard.model.snapshot()["busy"])
+        self.assertEqual(manager.create.call_args.kwargs["settings"]["environment"]["cpus"], 6)
+
+    def test_return_to_main_selects_continue_with_custom_settings(self):
+        for back in ("\x1b", "0", curses.KEY_LEFT, curses.KEY_BTAB):
+            with self.subTest(back=back):
+                dashboard, manager = self.make_dashboard()
+                frames = self.prepare_setup(dashboard, ["demo"], ["1", "\n", "6", "\n", back, "\n"])
+                dashboard.action("create", None)
+                wait_until(lambda: not dashboard.model.snapshot()["busy"])
+                self.assertEqual(manager.create.call_args.kwargs["settings"]["environment"]["cpus"], 6)
+                self.assertTrue(any("Continue" in row[2] and row[3] & curses.A_REVERSE
+                                    for row in frames[-1]))
+
+    def test_wizard_can_create_directly_from_a_section(self):
+        dashboard, manager = self.make_dashboard()
+        self.prepare_setup(dashboard, ["demo"], ["3", "\n", curses.KEY_F10])
+        dashboard.action("create", None)
+        wait_until(lambda: not dashboard.model.snapshot()["busy"])
+        self.assertIs(manager.create.call_args.kwargs["settings"]["services"]["caido"], True)
+        self.assertEqual(dashboard.prompt.call_count, 1)
+
+    def test_setup_enter_toggles_boolean_values_without_a_text_prompt(self):
+        dashboard, manager = self.make_dashboard()
+        self.prepare_setup(dashboard, ["demo"], ["3", "\n", curses.KEY_DOWN, "\n", "c"])
+        dashboard.action("create", None)
+        wait_until(lambda: not dashboard.model.snapshot()["busy"])
+        settings = manager.create.call_args.kwargs["settings"]
+        self.assertIs(settings["services"]["caido"], True)
+        self.assertIs(settings["services"]["desktop"], True)
+        self.assertEqual(dashboard.prompt.call_count, 1)
+
+    def test_setup_enter_cycles_network_mode_and_wraps(self):
+        for presses, expected in ((1, "offline"), (2, "open"), (3, "restricted")):
+            with self.subTest(presses=presses):
+                dashboard, manager = self.make_dashboard()
+                self.prepare_setup(dashboard, ["demo"], ["2"] + ["\n"] * presses + ["c"])
+                dashboard.action("create", None)
+                wait_until(lambda: not dashboard.model.snapshot()["busy"])
+                self.assertEqual(manager.create.call_args.kwargs["settings"]["network"]["mode"], expected)
+                self.assertEqual(dashboard.prompt.call_count, 1)
+
+    def test_setup_number_editor_replaces_selection_and_supports_caret_editing(self):
+        dashboard, manager = self.make_dashboard()
+        self.prepare_setup(dashboard, ["demo"],
+                           ["1", "\n", *"123", curses.KEY_HOME, curses.KEY_RIGHT,
+                            curses.KEY_DC, curses.KEY_BACKSPACE, "6", curses.KEY_END,
+                            curses.KEY_BACKSPACE, "\n", "c"])
+        dashboard.action("create", None)
+        wait_until(lambda: not dashboard.model.snapshot()["busy"])
+        self.assertEqual(manager.create.call_args.kwargs["settings"]["environment"]["cpus"], 6)
+        self.assertEqual(dashboard.prompt.call_count, 1)
+
+    def test_setup_shortcuts_are_text_and_f10_cannot_create_during_an_edit(self):
+        dashboard, manager = self.make_dashboard()
+        self.prepare_setup(dashboard, ["demo"],
+                           ["1", curses.KEY_DOWN, curses.KEY_DOWN, "\n", *"acfs012345qr",
+                            curses.KEY_F10, "\n", "c"])
+        dashboard.action("create", None)
+        wait_until(lambda: not dashboard.model.snapshot()["busy"])
+        manager.create.assert_called_once()
+        self.assertEqual(manager.create.call_args.kwargs["settings"]["environment"]["image"], "acfs012345qr")
+        self.assertEqual(dashboard.prompt.call_count, 1)
+
+    def test_invalid_inline_value_can_be_cancelled_without_changing_settings(self):
+        dashboard, manager = self.make_dashboard()
+        frames = self.prepare_setup(dashboard, ["demo"], ["1", "\n", "0", "\n", "\x1b", "c"])
+        dashboard.action("create", None)
+        wait_until(lambda: not dashboard.model.snapshot()["busy"])
+        self.assertEqual(manager.create.call_args.kwargs["settings"]["environment"]["cpus"],
+                         DEFAULTS["environment"]["cpus"])
+        self.assertTrue(any("Invalid" in row[2] for frame in frames for row in frame))
+
+    def test_inline_error_scrolls_with_a_field_at_the_bottom_of_the_viewport(self):
+        dashboard, manager = self.make_dashboard(height=12, width=80)
+        frames = self.prepare_setup(dashboard, ["demo"],
+                                    ["1", curses.KEY_END, "\n", "1", "\n", "\x1b", "c"])
+        dashboard.action("create", None)
+        wait_until(lambda: not dashboard.model.snapshot()["busy"])
+        self.assertTrue(any(row[0] == 6 and "Process limit" in row[2]
+                            for frame in frames for row in frame))
+        error_frame = next(frame for frame in frames
+                           if any(4 <= row[0] < 7 and "! Invalid" in row[2] for row in frame))
+        body = [row for row in error_frame if 4 <= row[0] < 7]
+        field_row = next(row[0] for row in body if "Process limit" in row[2])
+        error_row = next(row[0] for row in body if "! Invalid" in row[2])
+        self.assertEqual(error_row, field_row + 1)
+        self.assertTrue(any("at least 64" in row[2] for row in body))
+        self.assertEqual(manager.create.call_args.kwargs["settings"]["environment"]["pids_limit"],
+                         DEFAULTS["environment"]["pids_limit"])
+
+    def test_setup_number_input_stays_beside_the_field_on_small_and_normal_screens(self):
+        for height, width in ((10, 40), (24, 80)):
+            with self.subTest(size=(height, width)):
+                dashboard, manager = self.make_dashboard(height=height, width=width)
+                frames = self.prepare_setup(dashboard, ["demo"], ["1", "\n", "6", "\n", "c"])
+                dashboard.action("create", None)
+                wait_until(lambda: not dashboard.model.snapshot()["busy"])
+                self.assertEqual(manager.create.call_args.kwargs["settings"]["environment"]["cpus"], 6)
+                self.assertTrue(dashboard.screen.cursor_moves)
+                for y, x in dashboard.screen.cursor_moves:
+                    self.assertLess(y, height - 2)
+                    self.assertTrue(any(row[0] == y and row[1] < x and "CPUs" in row[2]
+                                        for frame in frames for row in frame))
+                self.assertEqual(dashboard.prompt.call_count, 1)
+
+    def test_long_inline_value_scrolls_to_caret_without_losing_text(self):
+        dashboard, manager = self.make_dashboard(height=10, width=40)
+        value = "/home/research/keys/identity-for-project-alpha"
+        frames = self.prepare_setup(dashboard, ["demo"],
+                                    ["4", curses.KEY_END, "\n", *value, curses.KEY_HOME, curses.KEY_END,
+                                     "\n", "c"])
+        dashboard.action("create", None)
+        wait_until(lambda: not dashboard.model.snapshot()["busy"])
+        self.assertEqual(manager.create.call_args.kwargs["settings"]["oob"]["ssh_key_path"], value)
+        body = [row[2] for frame in frames for row in frame if row[0] == 4]
+        self.assertTrue(any("project-alpha" in line or "ject-alpha" in line for line in body))
+        self.assertTrue(any("/home/rese" in line for line in body))
+        self.assertTrue(all(y == 4 and 0 <= x < 39 for y, x in dashboard.screen.cursor_moves))
+
+    def test_inline_edit_survives_resize_and_can_cancel_below_minimum_size(self):
+        for cancel_when_small in (False, True):
+            with self.subTest(cancel_when_small=cancel_when_small):
+                dashboard, manager = self.make_dashboard()
+                self.prepare_setup(dashboard, ["demo"], [])
+                events = [("1", None), ("\n", None), ("6", None), (curses.KEY_RESIZE, (8, 20)),
+                          ("c", None), (curses.KEY_F10, None)]
+                if cancel_when_small:
+                    events += [("\x1b", None), (curses.KEY_RESIZE, (24, 80)), ("c", None)]
+                else:
+                    events += [(curses.KEY_RESIZE, (24, 80)), ("\n", None), ("c", None)]
+                events = iter(events)
+                def read_key():
+                    key, size = next(events)
+                    if size:
+                        dashboard.screen.height, dashboard.screen.width = size
+                    return key
+                dashboard.screen.get_wch = read_key
+                dashboard.action("create", None)
+                wait_until(lambda: not dashboard.model.snapshot()["busy"])
+                self.assertEqual(manager.create.call_args.kwargs["settings"]["environment"]["cpus"],
+                                 DEFAULTS["environment"]["cpus"] if cancel_when_small else 6)
+                manager.create.assert_called_once()
+
+    def test_setup_main_uses_only_one_selection_pointer(self):
+        dashboard, manager = self.make_dashboard()
+        frames = self.prepare_setup(dashboard, ["demo"], [curses.KEY_DOWN, curses.KEY_DOWN, "\x1b"])
+        dashboard.action("create", None)
+        manager.create.assert_not_called()
+        body = " ".join(row[2] for row in frames[-1] if 3 <= row[0] < dashboard.screen.height - 4)
+        self.assertEqual(body.count(">"), 1)
+        self.assertIn("Resources", body)
+
+    def test_setup_main_aligns_shortcuts_and_separates_actions_with_blank_rows(self):
+        dashboard, manager = self.make_dashboard()
+        frames = self.prepare_setup(dashboard, ["demo"], ["\x1b"])
+        dashboard.action("create", None)
+        manager.create.assert_not_called()
+        expected = [("Resources", "1"), ("Network", "2"), ("Services", "3"),
+                    ("OOB", "4"), ("API credentials", "5"), ("Review settings", "r"),
+                    ("Continue", "c"), ("Cancel", "ESC")]
+        body = [row for row in frames[0] if 4 <= row[0] < dashboard.screen.height - 5]
+        positions, shortcut_columns = [], []
+        for label, shortcut in expected:
+            row = next(row for row in body if label in row[2])
+            text = row[2].rstrip()
+            self.assertTrue(text.endswith(shortcut), text)
+            positions.append(row[0])
+            shortcut_columns.append(row[1] + len(text) - len(shortcut))
+        self.assertEqual(len(set(shortcut_columns)), 1)
+        self.assertEqual([b - a for a, b in zip(positions, positions[1:])], [1, 1, 1, 1, 2, 2, 1])
+
+    def test_setup_main_navigation_skips_visual_gaps(self):
+        dashboard, manager = self.make_dashboard()
+        frames = self.prepare_setup(dashboard, ["demo"],
+                                    [curses.KEY_DOWN] * 5 + ["\n", "0"]
+                                    + [curses.KEY_DOWN] * 6 + ["\n"])
         dashboard.action("create", None)
         wait_until(lambda: not dashboard.model.snapshot()["busy"])
         manager.create.assert_called_once_with("demo", settings=manager.config.reload.return_value)
+        self.assertTrue(any("┌─ Review" in row[2] for frame in frames for row in frame))
+        self.assertTrue(any("Continue" in row[2] and row[3] & curses.A_REVERSE for row in frames[-1]))
+
+    def test_setup_review_groups_settings_and_summarizes_optional_values_without_secrets(self):
+        dashboard, manager = self.make_dashboard()
+        defaults = manager.config.reload.return_value
+        defaults["credentials"]["OPENAI_API_KEY"] = "private-review-secret"
+        frames = self.prepare_setup(dashboard, ["demo"],
+                                    ["r", curses.KEY_NPAGE, curses.KEY_NPAGE, curses.KEY_NPAGE, "c"])
+        dashboard.action("create", None)
+        wait_until(lambda: not dashboard.model.snapshot()["busy"])
+        text = "\n".join(review_lines(defaults))
+        for label in ("Resources", "Network", "Services", "API credentials",
+                      "Host ports", "Automatic", "Not configured", "1 of 9 configured"):
+            self.assertIn(label, text)
+        self.assertIn("OpenAI API key", text)
+        self.assertNotIn("private-review-secret", text)
+        self.assertNotIn("not set", text)
+        self.assertNotIn("Environment:", text)
+        shown = "\n".join(row[2] for frame in frames for row in frame)
+        self.assertNotIn("private-review-secret", shown)
+        self.assertIn("1 of 9 configured", shown)
+        self.assertTrue(any("Resources" in row[2] and row[3] & curses.A_BOLD
+                            for frame in frames for row in frame if row[0] >= 4))
+
+    def test_setup_review_wraps_long_values_without_truncation(self):
+        for width in (40, 80):
+            with self.subTest(width=width):
+                dashboard, manager = self.make_dashboard(height=60, width=width)
+                settings = copy.deepcopy(manager.config.reload.return_value)
+                image = "registry.example.test/long-project-name/another-long-component/agent-image:latest"
+                settings["environment"]["image"] = image
+                menu = SetupMenu("demo", settings, manager.config.reload.return_value)
+                menu.open(len(menu.tabs) - 1)
+                dashboard.setup_menu = menu
+                dashboard.draw()
+                body = [row[2] for row in dashboard.screen.writes
+                        if 4 <= row[0] < dashboard.screen.height - 3 and row[1] == 3]
+                start = next(index for index, line in enumerate(body) if "registry" in line)
+                value_column = body[start].index("registry")
+                end = next(index for index in range(start + 1, len(body))
+                           if "Shared memory" in body[index][:value_column])
+                heading = next(line for line in body if "Resources" in line)
+                next_column = heading.index("Network") if "Network" in heading else None
+                shown_value = "".join(line[value_column:next_column].strip() for line in body[start:end])
+                self.assertEqual(shown_value, image)
+                self.assertNotIn("…", "".join(body))
+
+    def test_obsolete_defaults_shortcut_does_not_create_or_discard_edits(self):
+        for shortcut in ("s", "S"):
+            with self.subTest(shortcut=shortcut):
+                dashboard, manager = self.make_dashboard()
+                self.prepare_setup(dashboard, ["demo"], ["1", "\n", "2", "\n", shortcut, "c"])
+                dashboard.action("create", None)
+                wait_until(lambda: not dashboard.model.snapshot()["busy"])
+                manager.create.assert_called_once()
+                self.assertEqual(manager.create.call_args.kwargs["settings"]["environment"]["cpus"], 2)
 
     def test_cancel_during_setup_or_review_never_creates(self):
-        for answers in ([None], ["demo", None], ["demo", "", "", "", "", "", None]):
-            with self.subTest(answers=answers):
+        cases = [([None], []), (["demo"], ["\x1b"]),
+                 (["demo"], ["5", "\x1b", "\x1b"]), (["demo"], ["r", "q", "q"]),
+                 (["demo"], [curses.KEY_DOWN] * 7 + ["\n"])]
+        for answers, keys in cases:
+            with self.subTest(keys=keys):
                 dashboard, manager = self.make_dashboard()
-                dashboard.prompt = Mock(side_effect=answers)
+                self.prepare_setup(dashboard, answers, keys)
                 dashboard.action("create", None)
                 manager.create.assert_not_called()
+                self.assertIsNone(dashboard.setup_menu)
                 self.assertIsNone(dashboard.model.snapshot()["panel"])
+
+    def test_cancelled_field_edit_keeps_value_and_returns_to_section(self):
+        dashboard, manager = self.make_dashboard()
+        self.prepare_setup(dashboard, ["demo"],
+                           ["1", "\n", "9", "\x1b", curses.KEY_DOWN, "\n", *"12g", "\n", "c"])
+        dashboard.action("create", None)
+        wait_until(lambda: not dashboard.model.snapshot()["busy"])
+        settings = manager.create.call_args.kwargs["settings"]
+        self.assertEqual(settings["environment"]["cpus"], DEFAULTS["environment"]["cpus"])
+        self.assertEqual(settings["environment"]["memory"], "12g")
 
     def test_wizard_validates_name_before_setup(self):
         dashboard, manager = self.make_dashboard()
-        dashboard.prompt = Mock(side_effect=["", "Bad Name", "a", "demo", "s"])
+        self.prepare_setup(dashboard, ["", "Bad Name", "a", "demo"], ["c"])
         dashboard.action("create", None)
         wait_until(lambda: not dashboard.model.snapshot()["busy"])
         self.assertEqual(manager.create.call_args.args, ("demo",))
 
-    def test_wizard_api_keys_are_masked_in_prompts_and_review(self):
+    def test_wizard_api_keys_are_masked_in_inline_editor_and_review(self):
         dashboard, manager = self.make_dashboard()
         defaults = manager.config.reload.return_value
         defaults.setdefault("credentials", {})["OPENAI_API_KEY"] = "existing-secret"
-        shown = []
-        answers = iter(["demo", "", "", "", "", "1", "new-secret", "", ""])
-        def answer(*args, **kwargs):
-            panel = dashboard.model.snapshot()["panel"]
-            if panel:
-                shown.extend(panel[1])
-            if kwargs.get("secret"):
-                self.assertEqual(args[1], "")
-            return next(answers)
-        dashboard.prompt = Mock(side_effect=answer)
+        frames = self.prepare_setup(dashboard, ["demo"],
+                                    ["5", "\n", *"new-secret", "\n", "r", curses.KEY_NPAGE, "c"])
         dashboard.action("create", None)
         wait_until(lambda: not dashboard.model.snapshot()["busy"])
         settings = manager.create.call_args.kwargs["settings"]
         self.assertEqual(settings["credentials"]["OPENAI_API_KEY"], "new-secret")
         self.assertEqual(defaults["credentials"]["OPENAI_API_KEY"], "existing-secret")
-        self.assertNotIn("existing-secret", "\n".join(shown))
-        self.assertNotIn("new-secret", "\n".join(shown))
-        self.assertIn("configured", "\n".join(review_lines("demo", settings)))
-        self.assertTrue(any(call.kwargs.get("secret") for call in dashboard.prompt.call_args_list))
+        shown = "\n".join(row[2] for frame in frames for row in frame)
+        self.assertNotIn("existing-secret", shown)
+        self.assertNotIn("new-secret", shown)
+        self.assertIn("configured", "\n".join(review_lines(settings)))
+        self.assertIn("*" * len("new-secret"), shown)
+        self.assertEqual(dashboard.prompt.call_count, 1)
+
+    def test_wizard_secret_edit_supports_keep_clear_and_cancel(self):
+        for answer, expected in (("", "saved-secret"), (None, "saved-secret"), ("-", "")):
+            with self.subTest(answer=answer):
+                dashboard, manager = self.make_dashboard()
+                manager.config.reload.return_value["credentials"]["OPENAI_API_KEY"] = "saved-secret"
+                edit_keys = ["\x1b"] if answer is None else [*answer, "\n"]
+                self.prepare_setup(dashboard, ["demo"], ["5", "\n", *edit_keys, "c"])
+                dashboard.action("create", None)
+                wait_until(lambda: not dashboard.model.snapshot()["busy"])
+                self.assertEqual(manager.create.call_args.kwargs["settings"]["credentials"]["OPENAI_API_KEY"], expected)
 
     def test_secret_prompt_hides_typed_text_and_distinguishes_cancel_from_empty(self):
         dashboard, _ = self.make_dashboard()
@@ -610,14 +909,53 @@ class DashboardTests(unittest.TestCase):
 
     def test_wizard_can_enable_optional_integration_with_its_credentials(self):
         dashboard, manager = self.make_dashboard()
-        dashboard.prompt = Mock(side_effect=["demo", "", "", "", "", "6", "gmail-secret",
-                                            "10", "codex,gmail", "", ""])
+        self.prepare_setup(dashboard, ["demo"],
+                           ["5"] + [curses.KEY_DOWN] * 5 + ["\n", *"gmail-secret", "\n"]
+                           + [curses.KEY_DOWN] * 4 + ["\n", *"codex,gmail", "\n", "c"])
         dashboard.action("create", None)
         wait_until(lambda: not dashboard.model.snapshot()["busy"])
         settings = manager.create.call_args.kwargs["settings"]
         self.assertEqual(settings["integrations"]["enabled"], ["codex", "gmail"])
         self.assertEqual(settings["credentials"]["GMAIL_ACCESS_TOKEN"], "gmail-secret")
         self.assertNotIn("gmail", manager.config.reload.return_value["integrations"]["enabled"])
+
+    def test_wizard_scrolls_to_last_credential_field_on_small_screens(self):
+        for height, width in ((10, 40), (24, 80)):
+            with self.subTest(size=(height, width)):
+                dashboard, manager = self.make_dashboard(height=height, width=width)
+                frames = self.prepare_setup(dashboard, ["demo"],
+                                            ["5"] + [curses.KEY_DOWN] * 11
+                                            + ["\n", *"glm-custom", "\n", "r", curses.KEY_NPAGE, "c"])
+                dashboard.action("create", None)
+                wait_until(lambda: not dashboard.model.snapshot()["busy"])
+                self.assertEqual(manager.create.call_args.kwargs["settings"]["integrations"]["glm_model"], "glm-custom")
+                self.assertTrue(any("GLM model" in row[2] and row[3] & curses.A_REVERSE
+                                    for frame in frames for row in frame))
+
+    def test_setup_field_stays_stable_between_redraws_on_small_screen(self):
+        dashboard, manager = self.make_dashboard(height=10, width=40)
+        defaults = manager.config.reload.return_value
+        menu = SetupMenu("demo", copy.deepcopy(defaults), defaults)
+        dashboard.setup_menu = menu
+        menu.open(2)
+        for selected, label in ((0, "Egress mode"), (3, "Allowed IPv4")):
+            with self.subTest(selected=selected):
+                menu.selected = selected
+                dashboard.draw()
+                expected = list(dashboard.screen.writes)
+                self.assertTrue(any(label in row[2] and row[3] & curses.A_REVERSE for row in expected))
+                for _ in range(3):
+                    dashboard.draw()
+                    self.assertEqual(dashboard.screen.writes, expected)
+
+    def test_wizard_can_cancel_when_terminal_is_too_small(self):
+        for height, width in ((1, 1), (8, 20)):
+            with self.subTest(size=(height, width)):
+                dashboard, manager = self.make_dashboard(height=height, width=width)
+                self.prepare_setup(dashboard, ["demo"], ["\x1b"])
+                dashboard.action("create", None)
+                manager.create.assert_not_called()
+                self.assertIsNone(dashboard.setup_menu)
 
     def test_apply_confirmation_explains_data_lifetime_and_can_cancel(self):
         dashboard, manager = self.make_dashboard()

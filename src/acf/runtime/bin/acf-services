@@ -4,12 +4,19 @@ import argparse
 import fcntl
 import json
 from pathlib import Path
-import subprocess
 import sys
 import time
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from service_display import field, service_lines
+from service_endpoints import service_controls, service_items
+from service_report import read_json, report
+import service_state
+from install_browser_policy import desired_mode
+
 RUN = Path('/run/acf')
+CONTEXT = Path('/opt/acf/service-context.json')
 
 
 def read_status(run=RUN):
@@ -22,10 +29,60 @@ def read_status(run=RUN):
         raise RuntimeError('Service supervisor is not ready; inspect container logs.') from None
 
 
-def control(action, name, run=RUN, timeout=90):
+def status_report():
+    status = report(read_status(), include_storage=False)
+    try:
+        status['caido_desired'] = desired_mode()
+    except PermissionError:
+        # Agent shells can inspect services without reading root's saved intent.
+        pass
+    context = read_json(CONTEXT, {})
+    if not isinstance(context, dict):
+        context = {}
+    hosts = context.get('published_hosts', {})
+    if not isinstance(hosts, dict):
+        hosts = {}
+    status['host_ip'] = context.get('host_ip', '')
+    status['ip'] = context.get('ip', '')
+    status['service_items'] = service_items(
+        status['services'], status['listeners'], context.get('published', {}),
+        status['ip'], context.get('settings', {}),
+        resolve_host=lambda bind, *args: hosts.get(bind or '0.0.0.0', ''))
+    return status
+
+
+def control(action, name, run=RUN, timeout=180):
+    if read_status(run).get('service_persistence') is True:
+        return _control(action, name, run, timeout)
+    # Sync upgrades shell commands without replacing the live supervisor.
+    # Serialize legacy callers through both the acknowledged change and save.
+    with (run / 'persistence.lock').open('a') as lock:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Timed out waiting to save service settings.') from None
+                time.sleep(.05)
+        service_state.seed(run / 'status.json')
+        _control(action, name, run, max(0, deadline - time.monotonic()))
+        services = read_status(run)['services']
+        if any(not isinstance(detail, dict) or type(detail.get('enabled')) is not bool
+               for detail in services.values()):
+            raise RuntimeError('Service changed, but this supervisor cannot save its settings. '
+                               'Stop and Start this environment once, then retry.')
+        service_state.save({key: detail['enabled'] for key, detail in services.items()},
+                           service_state.read_settings(), changed=name)
+
+
+def _control(action, name, run=RUN, timeout=180):
     status = read_status(run)
     if action not in ('start', 'stop', 'restart'):
         raise ValueError('Unknown service action.')
+    if name == 'caido' and status.get('caido_proxy_control') is not True:
+        raise RuntimeError('Caido routing needs the updated supervisor. Stop and Start this environment in the dashboard, then retry.')
     names = set(status['services'])
     if status.get('control_protocol') == 2:
         names.update(('browser', 'desktop'))
@@ -58,6 +115,19 @@ def control(action, name, run=RUN, timeout=90):
                 if time.monotonic() >= deadline:
                     raise TimeoutError('Service request is pending; inspect service status before retrying.')
                 time.sleep(.05)
+            # Protocol 1 removes the mailbox before publishing the new snapshot.
+            # Wait for enabled intent, so a completed stop cannot save stale on.
+            while True:
+                detail = read_status(run)['services'].get(name, {})
+                enabled = detail.get('enabled') if isinstance(detail, dict) else None
+                if type(enabled) is not bool:
+                    raise RuntimeError('Service changed, but this supervisor cannot save its settings. '
+                                       'Stop and Start this environment once, then retry.')
+                if enabled == (action != 'stop'):
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Service status is pending; inspect service status before retrying.')
+                time.sleep(.05)
         return
     request_id = uuid.uuid4().hex
     directory = run / 'control'
@@ -85,24 +155,27 @@ def control(action, name, run=RUN, timeout=90):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Inspect or control ACF container services')
+    parser = argparse.ArgumentParser(description='Show the sandbox IP and services, or control ACF services')
     parser.add_argument('action', choices=('status', 'start', 'stop', 'restart'), default='status', nargs='?')
     parser.add_argument('name', nargs='?')
-    parser.add_argument('--json', action='store_true')
+    parser.add_argument('--json', action='store_true', help='include raw process status, endpoints, and tmux sessions as JSON')
     args = parser.parse_args(argv)
     try:
         if args.action != 'status':
             control(args.action, args.name)
             return
-        status = read_status()
-        sessions = subprocess.run(['tmux', 'list-sessions', '-F', '#S'], capture_output=True, text=True)
-        status['sessions'] = sessions.stdout.splitlines() if sessions.returncode == 0 else []
+        status = status_report()
         if args.json:
             print(json.dumps(status))
         else:
-            for name, detail in status['services'].items():
-                print(f'{name:24} {detail["state"]:10} {detail["log"]}')
-            print('tmux sessions: ' + ', '.join(status['sessions']))
+            print('Sandbox IP: ' + field(status.get('host_ip')))
+            print('Services:')
+            display = {**status, 'service_controls': service_controls(
+                status['services'], status.get('service_controls'), status.get('control_protocol'))}
+            for line in service_lines(display):
+                print('  ' + line)
+            if not status.get('host_ip'):
+                print('Host addresses unavailable; Sync this environment in the dashboard.', file=sys.stderr)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f'acf-services: {exc}\n')
 

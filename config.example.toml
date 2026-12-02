@@ -27,6 +27,10 @@ files = 0
 # Example: [{host = 0, container = 3000, name = "app", protocol = "http"}].
 extra = []
 
+[services]
+# Browser traffic: true uses Caido; false connects directly.
+caido = false
+
 [oob]
 dns = ""
 ssh_host = ""

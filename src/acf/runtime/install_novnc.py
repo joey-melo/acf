@@ -1,4 +1,5 @@
-"""Add ACF's browser-profile toolbar to the distribution's noVNC page."""
+"""Configure responsive noVNC sessions and ACF's browser-profile toolbar."""
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -17,6 +18,17 @@ def install(webroot, desktop_webroot=None):
     assets = Path(__file__).with_name('novnc')
     for suffix in ('js', 'css'):
         shutil.copyfile(assets / f'profiles.{suffix}', webroot / f'acf-profiles.{suffix}')
+    # Use noVNC's native viewport observer and RFB desktop-size requests on
+    # initial connection, window resize, fullscreen, and reconnect. Mandatory
+    # settings also override old saved scaling modes and direct vnc.html URLs.
+    settings_path = webroot / 'mandatory.json'
+    settings = json.loads(settings_path.read_text()) if settings_path.exists() else {}
+    # An older image can still use Xvfb/x11vnc until it is rebuilt. Fit that
+    # fixed framebuffer locally; only TigerVNC can resize the remote display.
+    legacy_display = (not shutil.which('Xtigervnc')
+                      and shutil.which('Xvfb') and shutil.which('x11vnc'))
+    settings['resize'] = 'scale' if legacy_display else 'remote'
+    settings_path.write_text(json.dumps(settings) + '\n')
     # Direct host:port access opens the same one-connection browser page.
     index = webroot / 'index.html'
     if index.is_symlink():

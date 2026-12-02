@@ -87,6 +87,40 @@ class AgentAuthTests(unittest.TestCase):
         self.install()
         self.assertEqual(self.token(), 'global-login')
 
+    def test_explicit_login_replaces_newer_local_file_without_seed_metadata(self):
+        self.seed(token='explicit-login', timestamp=100)
+        self.write(self.home / '.codex/auth.json', 'expired-local-login', 200)
+        self.install(provider='codex', replace=True)
+        self.assertEqual(self.token(), 'explicit-login')
+        self.write(self.home / '.codex/auth.json', 'next-local-refresh', 300)
+        self.install()
+        self.assertEqual(self.token(), 'next-local-refresh')
+
+    def test_explicit_login_replaces_previously_considered_but_never_installed_seed(self):
+        self.seed(token='explicit-login', timestamp=100)
+        self.write(self.home / '.codex/auth.json', 'expired-local-login', 200)
+        self.install()
+        self.assertEqual(self.token(), 'expired-local-login')
+        self.install(provider='codex', replace=True)
+        self.assertEqual(self.token(), 'explicit-login')
+
+    def test_explicit_login_replaces_only_selected_provider(self):
+        self.seed(token='codex-login')
+        self.seed('claude', 'claude-login')
+        self.install()
+        self.write(self.home / '.codex/auth.json', 'expired-codex', 200)
+        self.write(self.home / '.claude/.credentials.json', 'current-claude', 200)
+        self.install(provider='codex', replace=True)
+        self.assertEqual(self.token(), 'codex-login')
+        self.assertEqual(self.token(self.home / '.claude/.credentials.json'), 'current-claude')
+
+    def test_explicit_replacement_requires_provider_before_changing_files(self):
+        self.seed()
+        before = list(self.home.iterdir())
+        with self.assertRaisesRegex(ValueError, 'explicit authentication provider'):
+            self.install(replace=True)
+        self.assertEqual(list(self.home.iterdir()), before)
+
     def test_deleted_login_is_restored_from_unchanged_seed(self):
         self.seed()
         self.install()
@@ -214,6 +248,24 @@ class AgentAuthTests(unittest.TestCase):
                 patch.object(auth, 'install_auth') as install:
             auth.main([])
         install.assert_called_once_with(self.home, provider=None)
+
+    def test_cli_explicit_login_replaces_requested_provider_in_both_homes(self):
+        user = SimpleNamespace(pw_dir='/home/agent', pw_uid=1000, pw_gid=1000)
+        with patch.object(auth.os, 'geteuid', return_value=0), \
+                patch.object(auth.pwd, 'getpwnam', return_value=user), \
+                patch.object(auth, 'install_auth') as install:
+            auth.main(['codex', '--replace'])
+        self.assertEqual(install.call_count, 2)
+        self.assertEqual(install.call_args_list[0].args, (Path('/root'),))
+        self.assertEqual(install.call_args_list[0].kwargs, {'provider': 'codex', 'replace': True})
+        self.assertEqual(install.call_args_list[1].args, (Path('/home/agent'),))
+        self.assertEqual(install.call_args_list[1].kwargs,
+                         {'provider': 'codex', 'replace': True, 'owner': (1000, 1000)})
+
+    def test_cli_rejects_replacement_without_provider(self):
+        with patch.object(auth, 'install_auth') as install, patch('sys.stderr'), self.assertRaises(SystemExit):
+            auth.main(['--replace'])
+        install.assert_not_called()
 
 
 if __name__ == '__main__':

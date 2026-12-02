@@ -8,26 +8,21 @@ import subprocess
 import time
 
 from browser_trust import ensure_caido_trust
+from browser_mode import PROXY_ARGUMENTS, routing_arguments
+from install_browser_policy import current_mode
 
 PROFILES = {
     'primary': {'desktop': 0, 'class': 'ACFBrowserPrimary', 'cdp': 9222},
     'secondary': {'desktop': 1, 'class': 'ACFBrowserSecondary', 'cdp': 9224},
 }
 RUN = Path('/run/acf')
-PROXY_ARGUMENTS = (
-    '--proxy-server=http://127.0.0.1:8080',
-    '--proxy-bypass-list=<-loopback>',
-    '--disable-quic',
-    '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-)
 
 
 def launch_arguments(profile):
     setting = PROFILES[profile]
     return ['chromium', '--no-sandbox', '--test-type', '--disable-dev-shm-usage', '--no-first-run',
             '--no-default-browser-check', '--password-store=basic', '--start-maximized',
-            '--hide-crash-restore-bubble', '--restore-last-session', *PROXY_ARGUMENTS,
+            '--hide-crash-restore-bubble', '--restore-last-session', *routing_arguments(),
             '--class=' + setting['class'],
             '--user-data-dir=/root/.config/acf/chromium-' + profile,
             '--remote-debugging-address=127.0.0.1',
@@ -60,7 +55,8 @@ def focus(profile):
 
 def launch(profile):
     # A failed trust/proxy setup must never launch an unproxied browser.
-    ensure_caido_trust()
+    if current_mode():
+        ensure_caido_trust()
     # Install Openbox's desktop/class rules before the first Chromium window maps.
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -92,7 +88,7 @@ def refresh_proxy():
         # Startup helpers may still be waiting for the desktop or Caido.
         if not arguments or 'chromium' not in Path(arguments[0]).name:
             continue
-        if set(PROXY_ARGUMENTS).issubset(arguments):
+        if set(routing_arguments()).issubset(arguments):
             continue
         run(['/opt/acf/bin/acf-services', 'restart', name], check=True)
         deadline = time.monotonic() + 25

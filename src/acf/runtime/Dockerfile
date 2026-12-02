@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM node:22-trixie-slim
-ARG CODEX_VERSION=0.166.0
-ARG CLAUDE_VERSION=2.1.318
+ARG CODEX_VERSION=latest
+ARG CLAUDE_VERSION=latest
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 TERM=xterm-256color \
     GHIDRA_HOME=/opt/acf-tools/ghidra GHIDRA_INSTALL_DIR=/opt/acf-tools/ghidra \
     PATH=/opt/acf/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-pip python3-venv build-essential \
     jq ripgrep file unzip zip xz-utils procps iproute2 iputils-ping dnsutils \
     netcat-openbsd socat less nano vim-tiny \
-    chromium xvfb x11vnc x11-utils openbox novnc python3-websockify \
+    chromium tigervnc-standalone-server x11-utils openbox novnc python3-websockify \
     dbus-x11 xterm fonts-liberation fonts-dejavu-core libnss3-tools \
     openjdk-21-jdk-headless && rm -rf /var/lib/apt/lists/*
 RUN npm install -g @openai/codex@${CODEX_VERSION} @anthropic-ai/claude-code@${CLAUDE_VERSION} \

@@ -106,6 +106,33 @@ class ServiceItemsTests(unittest.TestCase):
         self.assertEqual(by_name['desktop-http']['state'], 'stopped')
         self.assertEqual(by_name['novnc']['port'], 6080)
 
+    def test_combined_display_servers_claim_their_local_vnc_listeners(self):
+        result = self.items({name: {'state': 'running', 'endpoints': [{'port': port, 'protocol': 'tcp', 'scope': 'local'}]}
+                             for name, port in (('desktop', 5901), ('desktop-display', 5902))},
+                            [{'host': '127.0.0.1', 'port': port, 'protocol': 'tcp', 'name': 'Xtigervnc'}
+                             for port in (5901, 5902)])
+        by_name = {row['name']: row for row in result}
+        for name, port in (('desktop', 5901), ('desktop-display', 5902)):
+            self.assertEqual(by_name[name]['address'], f'127.0.0.1:{port}')
+            self.assertEqual(by_name[name]['scope'], 'local')
+        self.assertNotIn('Xtigervnc', by_name)
+
+    def test_legacy_vnc_servers_own_endpoints_without_duplicate_display_rows(self):
+        services = {name: {'state': 'running', 'endpoints': []} for name in ('desktop', 'desktop-display')}
+        services.update({name: {'state': 'running', 'endpoints': [{'port': port, 'protocol': 'tcp', 'scope': 'local'}]}
+                         for name, port in (('vnc', 5901), ('desktop-vnc', 5902))})
+        result = self.items(services, [{'host': '127.0.0.1', 'port': port, 'protocol': 'tcp', 'name': 'x11vnc'}
+                                      for port in (5901, 5902)])
+        by_name = {row['name']: row for row in result}
+        for name in ('desktop', 'desktop-display'):
+            self.assertEqual(by_name[name]['scope'], 'process')
+            self.assertEqual(by_name[name]['address'], '')
+        for name, port in (('vnc', 5901), ('desktop-vnc', 5902)):
+            self.assertEqual(by_name[name]['address'], f'127.0.0.1:{port}')
+            self.assertEqual(by_name[name]['scope'], 'local')
+            self.assertEqual(sum(row.get('port') == port for row in result), 1)
+        self.assertNotIn('x11vnc', by_name)
+
     def test_only_known_managed_services_receive_control_actions(self):
         rows = service_controls({}, [
             {'name': 'desktop', 'label': 'untrusted label', 'state': 'stopped'},
@@ -233,6 +260,38 @@ class ServiceItemsTests(unittest.TestCase):
 
 
 class RuntimeReportTests(unittest.TestCase):
+    def test_cli_report_preserves_raw_status_and_skips_storage_with_no_tmux(self):
+        status = {'services': {'files': {'state': 'running', 'log': '/var/log/acf/files.log'}},
+                  'control_protocol': 2, 'service_controls': [], 'future_field': 'preserved'}
+        with patch.object(reporter, 'read_json', return_value={}), \
+                patch.object(reporter, 'listeners', return_value=[]), \
+                patch.object(reporter, 'owner_names', return_value={}), \
+                patch.object(reporter, 'CACHE', Mock()), \
+                patch.object(reporter.subprocess, 'run', side_effect=FileNotFoundError) as run:
+            result = reporter.report(status, include_storage=False)
+        self.assertEqual(result['services'], status['services'])
+        self.assertEqual(result['future_field'], 'preserved')
+        self.assertEqual(result['sessions'], [])
+        self.assertEqual(result['storage'], '')
+        run.assert_called_once_with(['tmux', 'list-sessions', '-F', '#S'],
+                                    capture_output=True, text=True, timeout=1)
+
+    def test_report_preserves_caido_mode_and_live_control_capability(self):
+        for enabled in (True, False):
+            status = {'services': {'caido': {'state': 'running' if enabled else 'stopped'}},
+                      'control_protocol': 2, 'service_controls': [],
+                      'caido_proxy_control': True, 'caido_enabled': enabled}
+            with self.subTest(enabled=enabled), \
+                    patch.object(reporter, 'read_json', side_effect=[status, {}]), \
+                    patch.object(reporter, 'listeners', return_value=[]), \
+                    patch.object(reporter, 'owner_names', return_value={}), \
+                    patch.object(reporter, 'CACHE', Mock()), \
+                    patch.object(reporter.subprocess, 'run', return_value=Mock(returncode=0, stdout='')):
+                result = reporter.report()
+            self.assertIs(result['caido_proxy_control'], True)
+            self.assertIs(result['caido_enabled'], enabled)
+            self.assertEqual(result['services'], status['services'])
+
     def test_proc_tcp_parser_only_returns_listeners_and_ignores_docker_dns(self):
         rows = '''header
   0: 00000000:0BB8 00000000:0000 0A 0:0 00:0 0 0 0 123

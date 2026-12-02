@@ -4,8 +4,9 @@ import os
 from pathlib import Path
 import shutil
 
-from browser import PROXY_ARGUMENTS
+from browser_mode import PROXY_ARGUMENTS, routing_arguments
 from browser_trust import ensure_caido_trust
+from install_browser_policy import current_mode
 
 
 def desktop_environment():
@@ -44,11 +45,12 @@ def browser_arguments(urls=()):
     return ['chromium', '--no-sandbox', '--test-type', '--disable-dev-shm-usage',
             '--no-first-run', '--no-default-browser-check', '--password-store=basic',
             '--user-data-dir=/root/.config/acf/chromium-desktop',
-            '--restore-last-session', *PROXY_ARGUMENTS, *(urls or ('about:blank',))]
+            '--restore-last-session', *routing_arguments(), *(urls or ('about:blank',))]
 
 
 def launch_browser(urls=()):
-    ensure_caido_trust()
+    if current_mode():
+        ensure_caido_trust()
     command = browser_arguments(urls)
     # Chromium must use the same NSS certificate store that ensure_caido_trust
     # updates, rather than XFCE's isolated desktop configuration directories.

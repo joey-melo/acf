@@ -17,11 +17,11 @@ import urllib.request
 
 from acf.config import Config
 from acf.manager import Manager
-from test_integration import NOVNC_NO_AUTH_CHECK
+from test_integration import NOVNC_NO_AUTH_CHECK, NOVNC_RESIZE_CHECK
 
 
-DESKTOP = ('desktop-display', 'desktop-session', 'desktop-vnc', 'desktop-http')
-BROWSER = ('desktop', 'window-manager', 'vnc', 'novnc', 'browser-primary', 'browser-secondary')
+DESKTOP = ('desktop-display', 'desktop-session', 'desktop-http')
+BROWSER = ('desktop', 'window-manager', 'novnc', 'browser-primary', 'browser-secondary')
 CA_STUB = r'''
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -120,6 +120,17 @@ class DesktopIntegrationTests(unittest.TestCase):
                 self.fail('The isolated certificate fixture did not become ready')
             time.sleep(.2)
 
+    def resize_desktop(self, manager, container, port, display):
+        result = manager.docker.run('exec', '--env',
+            f'ACF_TEST_NOVNC_URL=ws://127.0.0.1:{port}/websockify',
+            container, 'node', '-e', NOVNC_RESIZE_CHECK, check=False, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for dimensions in ('1600x900', '720x1080', '1280x720'):
+            self.assertIn('resized framebuffer to ' + dimensions, result.stdout)
+        # Confirm the X desktop itself changed; a client-side stretch cannot pass.
+        dimensions = manager.docker.run('exec', container, 'xdpyinfo', '-display', display).stdout
+        self.assertIn('dimensions:    1280x720 pixels', dimensions)
+
     def wait_xfce(self, manager, project):
         probe = """from pathlib import Path
 import subprocess
@@ -206,6 +217,7 @@ enabled = []
                 browser_pids = self.pids(before, BROWSER)
                 self.wait_http(browser_url)
                 self.no_auth_desktop(manager, container, 6080)
+                self.resize_desktop(manager, container, 6080, ':1')
 
                 manager.service(project, 'start', 'desktop')
                 started = self.wait_services(manager, project, DESKTOP, 'running')
@@ -214,6 +226,7 @@ enabled = []
                 page = self.wait_http(desktop_url + 'vnc.html')
                 self.assertNotIn(b'acf-profiles.js', page)
                 self.no_auth_desktop(manager, container, 6082)
+                self.resize_desktop(manager, container, 6082, ':2')
                 self.assertEqual(self.pids(started, BROWSER), browser_pids)
                 hold_seconds = min(300, max(0, int(os.environ.get('ACF_DESKTOP_TEST_HOLD_SECONDS', '0'))))
                 if hold_seconds:

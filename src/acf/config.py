@@ -18,7 +18,7 @@ DEFAULTS: dict[str, Any] = {
     "environment": {"image": "acf:local", "cpus": 4, "memory": "8g", "pids_limit": 2048, "shm_size": "1g"},
     "network": {"mode": "restricted", "bind": "0.0.0.0", "advertise_host": "", "allow": [], "block": []},
     "ports": {**{key: 0 for key in INTERNAL_PORTS}, "extra": []},
-    "services": {"desktop": False},
+    "services": {"desktop": False, "caido": False},
     "integrations": {"enabled": ["codex", "claude", "openrouter", "glm", "caido", "oob"],
                      "openrouter_model": "anthropic/claude-sonnet-4.6", "glm_model": "glm-5.3"},
     "oob": {"dns": "", "ssh_host": "", "ssh_username": "", "ssh_key_path": ""},
@@ -66,6 +66,8 @@ desktop = 0
 extra = []
 
 [services]
+# Browser traffic: true routes everything through Caido; false connects directly.
+caido = false
 # Start the HTTP desktop automatically. It can also be started in the dashboard.
 desktop = false
 
@@ -215,8 +217,9 @@ def validate_settings(settings: dict) -> dict:
             raise ConfigError("Extra container ports must be unique and cannot publish internal VNC/CDP or existing service ports.")
         used_ports.add(mapping["host"])
         used_container_ports.add(mapping["container"])
-    if type(settings["services"]["desktop"]) is not bool:
-        raise ConfigError("services.desktop must be true or false.")
+    for service in ("desktop", "caido"):
+        if type(settings["services"][service]) is not bool:
+            raise ConfigError(f"services.{service} must be true or false.")
     integrations = settings["integrations"]
     enabled = integrations["enabled"]
     if not isinstance(enabled, list) or any(not isinstance(item, str) or item not in SECRET_KEYS for item in enabled):
@@ -248,6 +251,10 @@ def normalize_settings(settings: dict, base_dir: Path | None = None) -> dict:
     result = merge(DEFAULTS, settings)
     result["ports"].pop("novnc_secondary", None)
     validate_settings(result)
+    if "caido" not in settings.get("services", {}) and "enabled" in settings.get("integrations", {}):
+        # Preserve an explicit legacy allowlist without treating the default
+        # integration list as an instruction to enable Caido in new projects.
+        result["services"]["caido"] = "caido" in result["integrations"]["enabled"]
     value = result["oob"]["ssh_key_path"]
     if value:
         try:
@@ -285,6 +292,8 @@ def dump_toml(settings: dict) -> str:
 
 def _settings_layer(path: Path) -> dict:
     settings = read_toml(path)
+    if isinstance(settings.get("integrations", {}).get("enabled"), list) and "caido" not in settings.get("services", {}):
+        settings.setdefault("services", {})["caido"] = "caido" in settings["integrations"]["enabled"]
     if settings.get("oob", {}).get("ssh_key_path"):
         normalized = normalize_settings(settings, path.parent)
         settings["oob"]["ssh_key_path"] = normalized["oob"]["ssh_key_path"]
@@ -350,7 +359,7 @@ class Config:
 
     def reload(self) -> dict:
         """Read creation defaults; existing containers have independent snapshots."""
-        self.settings = normalize_settings(merge(merge(DEFAULTS, _settings_layer(self.path)),
+        self.settings = normalize_settings(merge(_settings_layer(self.path),
                                                   _settings_layer(self.root / "config.toml")), self.root)
         return self.settings
 

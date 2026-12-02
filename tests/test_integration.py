@@ -19,14 +19,34 @@ from acf.manager import Manager
 
 
 # Complete the noVNC WebSocket/RFB handshake without supplying credentials.
+# Optional resize targets exercise the same SetDesktopSize messages as noVNC.
 NOVNC_NO_AUTH_CHECK = r'''
 const socket = new WebSocket(process.env.ACF_TEST_NOVNC_URL || 'ws://127.0.0.1:6080/websockify', ['binary']);
 socket.binaryType = 'arraybuffer';
-let buffer = Buffer.alloc(0), stage = 0;
-const timeout = setTimeout(() => { console.error('noVNC handshake timed out'); process.exit(1); }, 10000);
+const targets = JSON.parse(process.env.ACF_TEST_NOVNC_SIZES || '[]');
+let buffer = Buffer.alloc(0), stage = 0, rectangles = 0, pixelBytes = 4;
+let screenID = 0, screenFlags = 0, targetIndex = 0, resizing = false, done = false;
+const timeout = setTimeout(() => { console.error('noVNC handshake or resize timed out'); process.exit(1); }, 10000);
 function take(size) { const value = buffer.subarray(0, size); buffer = buffer.subarray(size); return value; }
+function finish() {
+  done = true; clearTimeout(timeout); socket.onmessage = null; socket.close();
+  console.log('noVNC desktop connected without credentials');
+}
+function updateRequest() {
+  // One raw pixel is enough to solicit the ExtendedDesktopSize notification.
+  socket.send(Buffer.from([3, 0, 0, 0, 0, 0, 0, 1, 0, 1]));
+}
+function resize() {
+  const [width, height] = targets[targetIndex];
+  const message = Buffer.alloc(24);
+  message[0] = 251; message.writeUInt16BE(width, 2); message.writeUInt16BE(height, 4);
+  message[6] = 1; message.writeUInt32BE(screenID, 8);
+  message.writeUInt16BE(width, 16); message.writeUInt16BE(height, 18);
+  message.writeUInt32BE(screenFlags, 20);
+  resizing = true; socket.send(message); updateRequest();
+}
 socket.onerror = () => { console.error('noVNC connection failed'); process.exit(1); };
-socket.onclose = () => { if (stage !== 4) { console.error('noVNC closed before the desktop was ready'); process.exit(1); } };
+socket.onclose = () => { if (!done) { console.error('noVNC closed before the desktop was ready'); process.exit(1); } };
 socket.onmessage = event => {
   try {
     buffer = Buffer.concat([buffer, Buffer.from(event.data)]);
@@ -44,16 +64,60 @@ socket.onmessage = event => {
         if (buffer.length < 4) return;
         if (take(4).readUInt32BE() !== 0) throw Error('VNC rejected unauthenticated client');
         socket.send(Buffer.from([1])); stage = 3;
-      } else {
+      } else if (stage === 3) {
         if (buffer.length < 24 || buffer.length < 24 + buffer.readUInt32BE(20)) return;
         if (!buffer.readUInt16BE(0) || !buffer.readUInt16BE(2)) throw Error('Missing desktop framebuffer');
-        stage = 4; clearTimeout(timeout); socket.onmessage = null; socket.close();
-        console.log('noVNC desktop connected without credentials'); return;
+        pixelBytes = buffer[4] / 8;
+        take(24 + buffer.readUInt32BE(20)); stage = 4;
+        if (!targets.length) { finish(); return; }
+        // Request Raw and ExtendedDesktopSize; no compressed image decoder is needed.
+        const encodings = Buffer.alloc(12);
+        encodings[0] = 2; encodings.writeUInt16BE(2, 2); encodings.writeInt32BE(-308, 8);
+        socket.send(encodings); updateRequest();
+      } else if (rectangles) {
+        if (buffer.length < 12) return;
+        const x = buffer.readUInt16BE(0), y = buffer.readUInt16BE(2);
+        const width = buffer.readUInt16BE(4), height = buffer.readUInt16BE(6);
+        const encoding = buffer.readInt32BE(8);
+        let length = 12;
+        if (encoding === 0) length += width * height * pixelBytes;
+        else if (encoding === -308) {
+          if (buffer.length < 16) return;
+          length += 4 + buffer[12] * 16;
+        } else throw Error(`Unexpected framebuffer encoding ${encoding}`);
+        if (buffer.length < length) return;
+        const rectangle = take(length); rectangles--;
+        if (encoding === -308) {
+          if (rectangle[12] !== 1) throw Error('Expected one virtual display');
+          screenID = rectangle.readUInt32BE(16); screenFlags = rectangle.readUInt32BE(28);
+          if (!resizing) resize();
+          else if (x === 1) {
+            const expected = targets[targetIndex];
+            if (y !== 0 || width !== expected[0] || height !== expected[1]) {
+              throw Error(`Resize rejected or wrong framebuffer: ${width}x${height}, status ${y}`);
+            }
+            console.log(`noVNC resized framebuffer to ${width}x${height}`);
+            if (++targetIndex === targets.length) { finish(); return; }
+            resize();
+          }
+        }
+      } else {
+        if (!buffer.length) return;
+        if (buffer[0] === 0) {
+          if (buffer.length < 4) return;
+          rectangles = take(4).readUInt16BE(2);
+        } else if (buffer[0] === 2) take(1); // Bell
+        else if (buffer[0] === 3) {
+          if (buffer.length < 8 || buffer.length < 8 + buffer.readUInt32BE(4)) return;
+          take(8 + buffer.readUInt32BE(4)); // ServerCutText
+        } else throw Error(`Unexpected server message ${buffer[0]}`);
       }
     }
   } catch (error) { console.error(error.message); process.exit(1); }
 };
 '''
+
+NOVNC_RESIZE_CHECK = "process.env.ACF_TEST_NOVNC_SIZES = '[[1600,900],[720,1080],[1280,720]]';\n" + NOVNC_NO_AUTH_CHECK
 
 
 @unittest.skipUnless(os.environ.get('ACF_INTEGRATION') == '1', 'set ACF_INTEGRATION=1 for real Docker tests')
@@ -223,6 +287,9 @@ enabled = []
                         if time.monotonic() > deadline:
                             self.fail(connection.stderr or 'No unauthenticated noVNC desktop connection')
                         time.sleep(.5)
+                    resized = manager.docker.run('exec', name, 'node', '-e', NOVNC_RESIZE_CHECK, check=False, timeout=15)
+                    self.assertEqual(resized.returncode, 0, resized.stderr)
+                    self.assertIn('resized framebuffer to 720x1080', resized.stdout)
                 with self.subTest('dashboard service rows include built-in endpoints without secrets'):
                     rows = manager.list_projects()
                     listed = next(project for project in rows if project['name'] == 'alpha')
