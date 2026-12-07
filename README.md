@@ -54,13 +54,6 @@ destination is left untouched and reported as a conflict.
 5. Press Enter to attach a plain terminal, `v` for all service addresses, or `a`
    for browser/file URLs.
 
-The chosen name is also the sandbox's hostname: a project named
-`demo` shows `root@demo` in its terminal. Its Files browser
-tab is titled `demo | Files`, including when browsing subfolders.
-For existing sandboxes, **Apply settings** recreates the containers with the new
-hostname while retaining saved volumes; active sessions stop during recreation.
-The Files title update only needs **Sync** followed by a page reload.
-
 Missing runtime and guard images build automatically. The first build downloads
 system packages, browsers, and agent CLIs and can take several minutes.
 Before each new environment is created, ACF installs the latest stable Codex and
