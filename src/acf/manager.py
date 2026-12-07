@@ -33,7 +33,7 @@ FILE_EXPLORER_ASSETS = (
 SERVICE_RUNTIME_ASSETS = (
     'supervisor.py', 'service_report.py', 'service_endpoints.py', 'service_display.py', 'service_state.py',
     'desktop.py', 'install_novnc.py', 'install_sound_defaults.py', 'bin/acf-display',
-    'bin/acf-services', 'bin/acf-desktop-browser', 'novnc/profiles.js', 'novnc/profiles.css',
+    'bin/acf-services', 'bin/acf-desktop-browser', 'novnc/profiles.js', 'novnc/profiles.css', 'novnc/title.js',
     'desktop-share/applications/chromium.desktop', 'desktop-share/xfce4/helpers/acf-browser.desktop',
 )
 SHARED_SERVICE_MODULES = ('service_endpoints.py', 'service_display.py')
@@ -607,8 +607,23 @@ class Manager:
                                max_output=None if interactive else 8 * 1024 * 1024)
 
     def attach(self, name):
+        return self._tmux_session(name, "shell")
+
+    def _tmux_session(self, name, session, command=()):
         self._announce(self.start(name))
-        return self.exec(name, ["tmux", "new-session", "-A", "-s", "shell", "-c", "/workspace"])
+        args = ["tmux", "new-session", "-A", "-s", session, "-c", "/workspace", *command,
+                ";", "set-option", "-t", "=" + session + ":", "set-titles-string", name,
+                ";", "set-option", "-t", "=" + session + ":", "set-titles", "on"]
+        # Keep the outer terminal title independent of titles set by pane programs.
+        # Apply options after new-session so this also works with a fresh tmux server.
+        terminal = sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+        if terminal:
+            print("\033[22;0t", end="", flush=True)  # Save window and icon titles.
+        try:
+            return self.exec(name, args)
+        finally:
+            if terminal:
+                print("\033[23;0t", end="", flush=True)  # Restore on detach or failure.
 
     @staticmethod
     def _announce(warnings):
@@ -619,10 +634,9 @@ class Manager:
     def agent(self, name, kind, args=()):
         if kind not in {"codex", "claude", "openrouter", "glm"}:
             raise DockerError("Unknown agent. Choose codex, claude, openrouter or glm.")
-        self._announce(self.start(name))
         # tmux accepts a shell command string; quote every user-provided argument.
         command = shlex.join(["/usr/local/bin/acf-agent", kind, *args])
-        return self.exec(name, ["tmux", "new-session", "-A", "-s", f"agent-{kind}", "-c", "/workspace", command])
+        return self._tmux_session(name, f"agent-{kind}", [command])
 
     def list_projects(self):
         directory = self.config.home / "projects"

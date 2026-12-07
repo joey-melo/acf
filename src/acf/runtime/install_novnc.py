@@ -1,12 +1,31 @@
 """Configure responsive noVNC sessions and ACF's browser-profile toolbar."""
+from html import escape
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
 
+def install_title(webroot, title):
+    page = webroot / 'vnc.html'
+    html = page.read_text()
+    tag = f'<title>{escape(title)}</title>'
+    html, count = re.subn(r'<title\b[^>]*>.*?</title>', lambda _: tag, html,
+                         count=1, flags=re.IGNORECASE | re.DOTALL)
+    if not count:
+        html = html.replace('</head>', tag + '\n</head>', 1)
+    if 'src="acf-title.js"' not in html:
+        html = html.replace('</head>', '<script src="acf-title.js"></script>\n</head>', 1)
+    page.write_text(html)
+    shutil.copyfile(Path(__file__).with_name('novnc') / 'title.js', webroot / 'acf-title.js')
+
+
 def install(webroot, desktop_webroot=None):
     webroot = Path(webroot)
+    project = os.environ.get('ACF_PROJECT') or 'ACF'
+    browser_title, desktop_title = f'{project} | Browser', f'{project} | Desktop'
     page = webroot / 'vnc.html'
     html = page.read_text()
     if 'acf-profiles.js' not in html:
@@ -18,6 +37,7 @@ def install(webroot, desktop_webroot=None):
     assets = Path(__file__).with_name('novnc')
     for suffix in ('js', 'css'):
         shutil.copyfile(assets / f'profiles.{suffix}', webroot / f'acf-profiles.{suffix}')
+    install_title(webroot, browser_title)
     # Use noVNC's native viewport observer and RFB desktop-size requests on
     # initial connection, window resize, fullscreen, and reconnect. Mandatory
     # settings also override old saved scaling modes and direct vnc.html URLs.
@@ -38,7 +58,7 @@ def install(webroot, desktop_webroot=None):
         index.unlink()
     index.write_text('<!doctype html><html><head><meta charset="utf-8">'
                      '<meta http-equiv="refresh" content="0;url=vnc.html?autoconnect=1&amp;resize=remote">'
-                     '<title>ACF Browser</title></head><body><a href="vnc.html">Open browser</a></body></html>\n')
+                     f'<title>{escape(browser_title)}</title></head><body><a href="vnc.html">Open browser</a></body></html>\n')
     if desktop_webroot is not None:
         desktop = Path(desktop_webroot)
         source_path, destination_path = webroot.resolve(), desktop.resolve()
@@ -52,11 +72,18 @@ def install(webroot, desktop_webroot=None):
         desktop_page = desktop_page.replace('<link rel="stylesheet" href="acf-profiles.css">\n', '')
         desktop_page = desktop_page.replace('<script type="module" src="acf-profiles.js"></script>\n', '')
         (desktop / 'vnc.html').write_text(desktop_page)
+        install_title(desktop, desktop_title)
+        # copytree dereferences the distribution's legacy page alias. Point it
+        # back at the customized Desktop page instead of the copied Browser page.
+        alias = webroot / 'vnc_auto.html'
+        if alias.is_symlink() and alias.resolve() == page.resolve():
+            (desktop / alias.name).unlink()
+            (desktop / alias.name).symlink_to('vnc.html')
         for suffix in ('js', 'css'):
             (desktop / f'acf-profiles.{suffix}').unlink(missing_ok=True)
         (desktop / 'index.html').write_text('<!doctype html><html><head><meta charset="utf-8">'
                          '<meta http-equiv="refresh" content="0;url=vnc.html?autoconnect=1&amp;resize=remote">'
-                         '<title>ACF Desktop</title></head><body><a href="vnc.html">Open desktop</a></body></html>\n')
+                         f'<title>{escape(desktop_title)}</title></head><body><a href="vnc.html">Open desktop</a></body></html>\n')
 
 
 if __name__ == '__main__':

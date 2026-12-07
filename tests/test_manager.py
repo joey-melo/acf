@@ -732,7 +732,8 @@ class ManagerTests(unittest.TestCase):
         self.manager.exec = Mock()
         arguments = ["$(touch /tmp/pwned)", "a; echo injection", "a'b", "two words"]
         self.manager.agent("demo", "codex", arguments)
-        command = self.manager.exec.call_args.args[1][-1]
+        tmux_args = self.manager.exec.call_args.args[1]
+        command = tmux_args[tmux_args.index(";") - 1]
         self.assertEqual(shlex.split(command), ["/usr/local/bin/acf-agent", "codex", *arguments])
 
     def test_new_login_is_delivered_only_to_the_requested_enabled_provider(self):

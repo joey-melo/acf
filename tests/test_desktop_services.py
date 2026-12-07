@@ -358,7 +358,7 @@ class DesktopNoVNCTests(unittest.TestCase):
             self.assertNotIn('acf-profiles', (desktop_root / 'vnc.html').read_text())
             self.assertIn('existing noVNC', (desktop_root / 'vnc.html').read_text())
             self.assertEqual((desktop_root / 'app/ui.js').read_text(), 'noVNC assets')
-            self.assertIn('ACF Desktop', (desktop_root / 'index.html').read_text())
+            self.assertIn('ACF | Desktop', (desktop_root / 'index.html').read_text())
             self.assertFalse((desktop_root / 'acf-profiles.js').exists())
             self.assertEqual(json.loads((desktop_root / 'mandatory.json').read_text()),
                              {'resize': 'remote', 'bell': 'off'})
