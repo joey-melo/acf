@@ -126,7 +126,7 @@ settings** from the dashboard replaces those servers and enables remote resizing
 The installer switches the mandatory resize mode from `scale` to `remote` when
 TigerVNC becomes available. Sync alone preserves running display sessions.
 
-The web file explorer is opens the container filesystem
+The web file explorer opens the container filesystem
 without a token or login. It provides a folder tree, breadcrumbs, text previews,
 rendered/raw Markdown, copy contents, uploads, and downloads. Quick access opens
 `/root`, `/root/Downloads`, or `/workspace`. Upload files shows the current folder
